@@ -1,0 +1,42 @@
+name: Bug report
+description: Something doesn't work — connection, OAuth, a tool call, CI
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, what you got (error text/screenshot).
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Bridge version / commit
+      placeholder: "v1.1.0 or git sha"
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: MCP client
+      placeholder: "Gemini Connected Apps (custom app), Claude.ai, ..."
+    validations:
+      required: true
+  - type: input
+    id: deploy
+    attributes:
+      label: How the server is published
+      placeholder: "Tailscale Funnel --https=8443, Cloudflare Tunnel, nginx + TLS ..."
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: "journalctl -u smmcp lines and/or audit.jsonl — remove tokens, codes and passwords first."
+      render: text
+  - type: checkboxes
+    id: selftest
+    attributes:
+      label: Selftest
+      options:
+        - label: selftest.py (50 checks) passes against this build

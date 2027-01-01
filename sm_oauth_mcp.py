@@ -589,7 +589,7 @@ def mcp_result(msg):
         return {"id": mid, "result": {
             "protocolVersion": ver,
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "supermemory", "version": "1.0.0"},
+            "serverInfo": {"name": "supermemory", "version": "1.1.0"},
             "instructions": INSTRUCTIONS,
         }}, None
     if method in ("notifications/initialized", "initialized", "notifications/cancelled"):
@@ -674,7 +674,8 @@ def authorization_server_metadata():
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "scopes_supported": [SCOPE],
-        "revocation_endpoint": None,
+        "revocation_endpoint": PUBLIC_URL + "/revoke",
+        "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "service_documentation": "https://supermemory.ai/docs/self-hosting/overview",
     }
 
@@ -891,6 +892,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._token()
         if path == "/oauth/approve":
             return self._approve_submit()
+        if path == "/revoke":
+            return self._revoke()
         return self._send(404, "not found")
 
     # -- OAuth endpoints
@@ -1108,6 +1111,33 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, tok, {"Cache-Control": "no-store"})
 
         return self._json(400, {"error": "unsupported_grant_type"})
+
+    def _revoke(self):
+        """RFC 7009 token revocation. Unknown/expired tokens still answer 200 (per RFC)."""
+        form = self._form()
+        token = form.get("token") or ""
+        cid, secret = client_credentials(self, form)
+        client = client_ok(cid, secret)
+        if not client:
+            return self._json(401, {"error": "invalid_client", "error_description": "client authentication failed"})
+        tk = token_key(token)
+
+        def fn(d):
+            revoked = False
+            for bucket in ("access", "refresh"):
+                rec = d[bucket].get(tk)
+                if rec and rec.get("client_id") == cid:
+                    d[bucket].pop(tk, None)
+                    revoked = True
+            if revoked:
+                # keep a tombstone so a revoked refresh token is treated like a rotated one
+                d.setdefault("used_refresh", {})[tk] = time.time() + REFRESH_TTL
+            return revoked
+
+        revoked = STORE.mutate(fn) if token else False
+        if revoked:
+            log("token revoked client=%s" % cid[:12])
+        return self._send(200, "", "text/plain; charset=utf-8", {"Cache-Control": "no-store"})
 
     # -- MCP endpoint
     def _mcp_post(self):

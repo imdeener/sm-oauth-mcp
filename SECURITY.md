@@ -46,6 +46,9 @@ Out of scope for this server: the Supermemory binary itself, the network path/TL
   file cannot be replayed. Access TTL 1 h, refresh TTL 30 d with **rotation**;
   presenting a rotated refresh token again revokes the whole token family for that
   client.
+- **Revocation**: RFC 7009 `POST /revoke` lets the owning client revoke an access or
+  refresh token (client authentication required). Revoked refresh tokens are tombstoned
+  like rotated ones, so a later replay still triggers family revocation.
 - `state.json` is written atomically with mode 0600 inside a 0700 directory; codes,
   tokens and refresh tombstones are pruned on load and on every mutation.
 - The MCP endpoint requires a valid bearer token; missing/invalid gets 401 with
@@ -59,9 +62,10 @@ Out of scope for this server: the Supermemory binary itself, the network path/TL
 
 ## Residual risks (accepted, documented)
 
-- **No revocation endpoint (RFC 7009)**: revoke by deleting `state.json` and restarting.
-  A stolen refresh token stays valid until it is used (rotation then invalidates it and
-  revokes the family) or the TTL expires.
+- **Revocation needs the client's own credentials** (RFC 7009 `POST /revoke`); to cut
+  off every client at once, delete `state.json` and restart. A stolen refresh token
+  stays valid until it is used (rotation then invalidates it and revokes the family),
+  revoked, or the TTL expires.
 - **state.json is not encrypted**: tokens are hashed, but `client_secret`s are stored
   so client authentication can be checked; anyone with root on the host already controls
   the service.
