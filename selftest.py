@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import secrets
+import socket
 import sys
 import time
 import urllib.error
@@ -108,8 +109,10 @@ challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
 qs = urllib.parse.urlencode({"response_type": "code", "client_id": cid, "redirect_uri": REDIRECT,
                              "code_challenge": challenge, "code_challenge_method": "S256", "state": "st1", "scope": "supermemory"})
 s, h, b = req("GET", "/authorize?" + urllib.parse.urlencode({"response_type": "code", "client_id": cid,
-                                                           "redirect_uri": REDIRECT}))
-check("authorize missing PKCE -> 400", s == 400, (s, b))
+                                                           "redirect_uri": REDIRECT, "state": "stx"}))
+check("authorize missing PKCE -> 302 error=invalid_request (RFC 6749 4.1.2.1)",
+      s == 302 and "error=invalid_request" in h.get("Location", "") and "state=stx" in h.get("Location", ""),
+      (s, h.get("Location", "")))
 s, h, b = req("GET", "/authorize?" + urllib.parse.urlencode({"response_type": "code", "client_id": cid,
                                                            "redirect_uri": "http://127.0.0.1:9999/other",
                                                            "code_challenge": challenge, "code_challenge_method": "S256"}))
@@ -125,10 +128,21 @@ check("approve page 200 with form", s == 200 and 'name="password"' in b and txn 
 check("approve page sends X-Frame-Options DENY + CSP frame-ancestors none",
       h.get("X-Frame-Options") == "DENY" and "frame-ancestors 'none'" in h.get("Content-Security-Policy", "")
       and h.get("X-Content-Type-Options") == "nosniff", (h.get("X-Frame-Options"), h.get("Content-Security-Policy")))
+_csp_dirs = [part.strip() for part in h.get("Content-Security-Policy", "").split(";")]
+_form_action = next((part.split()[1:] for part in _csp_dirs if part.startswith("form-action")), [])
+_form_action_hosts = {urllib.parse.urlsplit(src).hostname for src in _form_action if "://" in src}
+_google_host = urllib.parse.urlsplit(google_redirect).hostname
+check("consent CSP form-action includes redirect origins, page has no server path",
+      "'self'" in _form_action
+      and any(h == _google_host for h in _form_action_hosts)
+      and "/etc/smmcp" not in b, (_form_action, _form_action_hosts, "/etc/smmcp" in b))
 s, h, b = req("POST", "/oauth/approve", form={"txn": txn, "password": "wrong-" + secrets.token_hex(4)})
 check("approve wrong password -> 401", s == 401, (s, b[:120]))
 s, h, b = req("POST", "/oauth/approve", form={"txn": txn, "password": OWNER})
 check("approve right password -> 303 with code", s == 303 and "code=" in h.get("Location", ""), (s, h, b[:120]))
+check("303 carries no-store + nosniff headers",
+      h.get("Cache-Control") == "no-store" and h.get("X-Content-Type-Options") == "nosniff"
+      and h.get("Referrer-Policy") == "no-referrer", dict(h))
 code = urllib.parse.parse_qs(urllib.parse.urlsplit(h.get("Location", "")).query).get("code", [""])[0]
 st = urllib.parse.parse_qs(urllib.parse.urlsplit(h.get("Location", "")).query).get("state", [""])[0]
 check("state echoed back", st == "st1", st)
@@ -138,12 +152,12 @@ check("approve reused txn -> 400", s == 400, (s, b[:120]))
 if LOCKOUT:
     s, h, b = req("GET", "/authorize?" + qs)
     txn_l = urllib.parse.parse_qs(urllib.parse.urlsplit(h["Location"]).query)["txn"][0]
-    last = None
+    codes = []
     for i in range(5):
-        last = req("POST", "/oauth/approve", form={"txn": txn_l, "password": "bad-" + str(i)})
-    check("approve 5 wrong passwords -> 401s", all(x[0] == 401 for x in [last]), last[0])
+        codes.append(req("POST", "/oauth/approve", form={"txn": txn_l, "password": "bad-" + str(i)})[0])
+    check("approve 5 wrong passwords -> 401 each", codes == [401] * 5, codes)
     s, h, b = req("POST", "/oauth/approve", form={"txn": txn_l, "password": OWNER})
-    check("approve after 5 wrong on same txn -> 400 (txn burned)", s == 400, (s, b[:120]))
+    check("approve 6th attempt on burned txn -> 429 (atomic per-txn limit)", s == 429, (s, b[:120]))
 
 # 7. token: bad verifier, bad client secret, then good
 s, h, b = req("POST", "/token", form={"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT,
@@ -284,6 +298,179 @@ check("refresh reuse revokes client family (other access token) -> 401", s == 40
 s, h, b = req("POST", "/token", form={"grant_type": "refresh_token", "refresh_token": rot["refresh_token"],
                                        "client_id": cid, "client_secret": csec})
 check("refresh reuse revokes rotated refresh token -> 400", s == 400, (s, b))
+
+
+# 11. regression checks for review findings (v1.2.0)
+import time as _time
+
+
+def raw_socket(path, body=b"", hdrs=""):
+    host, port = BASE.split("//", 1)[1].split(":")
+    sock = socket.create_connection((host, int(port)), timeout=30)
+    head = "POST %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n%s\r\n" % (path, host, hdrs)
+    sock.sendall(head.encode() + body)
+    data = b""
+    try:
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    except socket.timeout:
+        pass
+    sock.close()
+    status = int(data.split(b" ")[1]) if b" " in data and len(data.split(b" ")) > 1 else 0
+    return status, data.decode("utf-8", "replace")
+
+
+# 11a. redirect allowlist: newline injection + exact prefix handling
+s, h, b = req("POST", "/register", body={"redirect_uris": [google_redirect + "\n"], "client_name": "nl"})
+check("DCR rejects redirect with trailing newline", s == 400, (s, b))
+s, h, b = req("POST", "/register", body=[1, 2, 3])
+check("DCR non-object JSON -> 400 (no crash)", s == 400, (s, b))
+
+# 11b. /authorize error redirects, scope validation, HEAD, empty state
+def _authz_qs(**kw):
+    base = {"response_type": "code", "client_id": cid, "redirect_uri": REDIRECT,
+            "code_challenge": challenge, "code_challenge_method": "S256", "state": "st2"}
+    base.update(kw)
+    return urllib.parse.urlencode({k: v for k, v in base.items() if v is not None})
+
+s, h, b = req("GET", "/authorize?" + _authz_qs(scope="admin root"))
+check("authorize unknown scope -> 302 error=invalid_scope",
+      s == 302 and "error=invalid_scope" in h.get("Location", ""), (s, h.get("Location", "")))
+s, h, b = req("GET", "/authorize?" + _authz_qs(response_type="token"))
+check("authorize response_type=token -> 302 error=unsupported_response_type",
+      s == 302 and "error=unsupported_response_type" in h.get("Location", ""), (s, h.get("Location", "")))
+s, h, b = req("HEAD", "/authorize?" + _authz_qs())
+check("HEAD /authorize -> 405 (creates no pending txn)", s == 405, s)
+s, h, b = req("GET", "/authorize?" + _authz_qs(state=""))
+txn_es = urllib.parse.parse_qs(urllib.parse.urlsplit(h.get("Location", "")).query).get("txn", [""])[0]
+s, h, b = req("POST", "/oauth/approve", form={"txn": txn_es, "password": OWNER})
+check("empty state echoed back on 303", s == 303 and "state=" in h.get("Location", ""), (s, h.get("Location", "")))
+
+# 11c. raw socket protocol edges
+T = jbody(req("POST", "/token", form={"grant_type": "authorization_code", "code": fresh_code(),
+                                       "redirect_uri": REDIRECT, "client_id": cid, "client_secret": csec,
+                                       "code_verifier": verifier})[2])
+AUTH3 = {"Authorization": "Bearer " + T["access_token"], "Accept": "application/json, text/event-stream"}
+AUTH["Authorization"] = AUTH3["Authorization"]  # later call_tool() checks use this fresh token
+check("fresh token pair for regression section -> 200", bool(T.get("access_token")), T)
+st, txt = raw_socket("/mcp", b"-1\r\n", "Transfer-Encoding: chunked\r\nContent-Type: application/json\r\nAuthorization: Bearer %s\r\n" % T["access_token"])
+check("negative chunk size -> 400", st == 400, (st, txt[:120]))
+st, txt = raw_socket("/token", b"", "Content-Length: -5\r\nContent-Type: application/x-www-form-urlencoded\r\n")
+check("negative Content-Length -> 400", st == 400, (st, txt[:120]))
+st, txt = raw_socket("/register", b"", "Content-Length: 5000000\r\nContent-Type: application/json\r\n")
+check("oversized Content-Length on /register -> 413", st == 413, (st, txt[:120]))
+
+# 11d. RFC 7009 details + revoked access token must not tombstone refresh
+s, h, b = req("POST", "/revoke", form={"client_id": cid, "client_secret": csec})
+check("revoke without token -> 400 invalid_request", s == 400 and jbody(b).get("error") == "invalid_request", (s, b))
+s, h, b = req("POST", "/token", form={"grant_type": "authorization_code", "code": fresh_code(),
+                                       "redirect_uri": REDIRECT, "client_id": cid, "client_secret": csec,
+                                       "code_verifier": verifier})
+T2 = jbody(b)
+s, h, b = req("POST", "/revoke", form={"token": T2["access_token"], "client_id": cid, "client_secret": csec})
+check("revoke access token -> 200", s == 200, (s, b))
+s, h, b = req("POST", "/token", form={"grant_type": "refresh_token", "refresh_token": T2["access_token"],
+                                       "client_id": cid, "client_secret": csec})
+check("revoked access token used as refresh_token -> 400 invalid_grant", s == 400 and jbody(b).get("error") == "invalid_grant", (s, b))
+s, h, b = req("POST", "/token", form={"grant_type": "refresh_token", "refresh_token": T2["refresh_token"],
+                                       "client_id": cid, "client_secret": csec})
+T3 = jbody(b)
+check("refresh of the same pair still works after access revoke (no tombstone poison)",
+      s == 200 and T3.get("access_token"), (s, b))
+s, h, b = req("POST", "/mcp", body=init, headers={"Authorization": "Bearer " + T3.get("access_token", "x"), "Accept": "application/json"})
+check("rotated pair access token valid after that", s == 200, s)
+
+# 11e. cross-client isolation
+R2 = "http://127.0.0.1:9999/cb/" + secrets.token_hex(4)
+s, h, b = req("POST", "/register", body={"redirect_uris": [R2], "client_name": "second client"})
+c2 = jbody(b) or {}
+cid2, csec2 = c2.get("client_id", ""), c2.get("client_secret", "")
+check("DCR second client -> 201", s == 201 and cid2, (s, b))
+
+c_steal = fresh_code()
+s, h, b = req("POST", "/token", form={"grant_type": "authorization_code", "code": c_steal, "redirect_uri": REDIRECT,
+                                       "client_id": cid2, "client_secret": csec2, "code_verifier": verifier})
+check("other client cannot redeem a code -> 400", s == 400 and jbody(b).get("error") == "invalid_grant", (s, b))
+s, h, b = req("POST", "/token", form={"grant_type": "authorization_code", "code": c_steal, "redirect_uri": REDIRECT,
+                                       "client_id": cid, "client_secret": csec, "code_verifier": verifier})
+check("owning client can still redeem the code afterwards (not burned)", s == 200, (s, b))
+T4 = jbody(b)
+
+s, h, b = req("POST", "/token", form={"grant_type": "refresh_token", "refresh_token": T4["refresh_token"],
+                                       "client_id": cid2, "client_secret": csec2})
+check("other client cannot consume a refresh token -> 400", s == 400, (s, b))
+s, h, b = req("POST", "/revoke", form={"token": T4["access_token"], "client_id": cid2, "client_secret": csec2})
+s2, h2, b2 = req("POST", "/mcp", body=init, headers={"Authorization": "Bearer " + T4["access_token"], "Accept": "application/json"})
+check("other client revoke is a no-op for the owner's token", s == 200 and s2 == 200, (s, s2))
+
+s, h, b = req("POST", "/token", form={"grant_type": "refresh_token", "refresh_token": T4["refresh_token"],
+                                       "client_id": cid, "client_secret": csec})
+T5 = jbody(b)
+check("owner refresh still works after foreign attempts -> 200", s == 200 and T5.get("access_token"), (s, b))
+s, h, b = req("POST", "/token", form={"grant_type": "refresh_token", "refresh_token": T4["refresh_token"],
+                                       "client_id": cid2, "client_secret": csec2})
+check("foreign replay of a rotated token -> generic 400 invalid_grant, no reuse hint",
+      s == 400 and jbody(b).get("error") == "invalid_grant"
+      and "reuse" not in json.dumps(jbody(b)).lower(), (s, b))
+s, h, b = req("POST", "/mcp", body=init, headers={"Authorization": "Bearer " + T5["access_token"], "Accept": "application/json"})
+check("owner family survives a foreign replay of a rotated token", s == 200, s)
+
+# 11f. code replay revokes tokens minted from that code
+c_rp = fresh_code()
+s, h, b = req("POST", "/token", form={"grant_type": "authorization_code", "code": c_rp, "redirect_uri": REDIRECT,
+                                       "client_id": cid, "client_secret": csec, "code_verifier": verifier})
+T6 = jbody(b)
+s, h, b = req("POST", "/token", form={"grant_type": "authorization_code", "code": c_rp, "redirect_uri": REDIRECT,
+                                       "client_id": cid, "client_secret": csec, "code_verifier": verifier})
+s2, h2, b2 = req("POST", "/mcp", body=init, headers={"Authorization": "Bearer " + T6["access_token"], "Accept": "application/json"})
+check("replayed code -> 400 and tokens minted from it are revoked", s == 400 and s2 == 401, (s, s2))
+
+# 11g. JSON-RPC edges
+A = AUTH3
+s, h, b = req("POST", "/mcp", body={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                     "params": {"name": "no_such_tool", "arguments": {}}}, headers=A)
+check("unknown tool -> JSON-RPC -32602", s == 200 and (jbody(b) or {}).get("error", {}).get("code") == -32602, (s, b[:200]))
+s, h, b = req("POST", "/mcp", body={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                     "params": {"name": "memory_search", "arguments": {"query": "x", "namespace": "../x"}}}, headers=A)
+check("namespace traversal -> JSON-RPC -32602", s == 200 and (jbody(b) or {}).get("error", {}).get("code") == -32602, (s, b[:200]))
+s, h, b = req("POST", "/mcp", body={"jsonrpc": "1.0", "id": 1, "method": "ping"}, headers=A)
+check("wrong jsonrpc version -> 400 -32600", s == 400 and (jbody(b) or {}).get("error", {}).get("code") == -32600, (s, b[:200]))
+s, h, b = req("POST", "/mcp", body=[], headers=A)
+check("empty batch -> 400 -32600", s == 400 and (jbody(b) or {}).get("error", {}).get("code") == -32600, (s, b[:200]))
+s, h, b = req("POST", "/mcp", body=[{"jsonrpc": "2.0", "method": "notifications/initialized"},
+                                     {"jsonrpc": "2.0", "id": 7, "method": "ping"}], headers=A)
+jb = jbody(b)
+check("batch: notification skipped, ping answered", s == 200 and isinstance(jb, list) and len(jb) == 1
+      and jb[0].get("id") == 7, (s, b[:200]))
+s, h, b = req("POST", "/mcp", body={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": []}, headers=A)
+check("non-object params tolerated -> tools/list works", s == 200 and len((jbody(b) or {}).get("result", {}).get("tools", [])) == 8, (s, b[:160]))
+
+# 11h. tool semantics
+t0 = _time.time()
+s, h, b = req("POST", "/mcp", body={"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                                     "params": {"name": "memory_get", "arguments": {"namespace": PROBE, "id": "definitely-missing-" + secrets.token_hex(4)}}}, headers=A)
+r11 = jbody(b) or {}
+t11 = ((r11.get("result") or {}).get("content") or [{}])[0].get("text", "")
+check("memory_get missing doc -> fast tool error (no 30s stall)",
+      s == 200 and (r11.get("result") or {}).get("isError") and "not found" in t11 and (_time.time() - t0) < 10,
+      (round(_time.time() - t0, 1), t11[:160]))
+s, err, txt = call_tool("memory_search", {"query": "deploy", "namespace": pick, "limit": -1})
+try:
+    lst = json.loads(txt)
+except Exception:
+    lst = None
+check("memory_search limit=-1 clamps (valid JSON, <=1 result)", s == 200 and not err and isinstance(lst, list) and len(lst) <= 1, (s, txt[:160]))
+s, h, b = req("POST", "/mcp", body={"jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                                     "params": {"name": "memory_add", "arguments": {"namespace": PROBE, "content": "A" * 5000}}}, headers=A)
+check("memory_add oversized content refused -> -32602", s == 200 and (jbody(b) or {}).get("error", {}).get("code") == -32602, (s, b[:160]))
+s, err, txt = call_tool("memory_add", {"namespace": PROBE, "content": "password is hunter2hunter2"})
+check("secret guard: 'password is ...' refused", s == 200 and err and "refused" in txt, (s, err, txt[:160]))
+s, h, b = req("POST", "/mcp", body={"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                                     "params": {"name": "memory_add", "arguments": "not-an-object"}}, headers=A)
+check("tools/call arguments non-object -> -32602", s == 200 and (jbody(b) or {}).get("error", {}).get("code") == -32602, (s, b[:160]))
 
 # cleanup probe namespace via REST
 if SM_KEY:

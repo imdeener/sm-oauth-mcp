@@ -31,17 +31,32 @@ Out of scope for this server: the Supermemory binary itself, the network path/TL
   password grants. Authorization codes are single use, short-lived, and bound to
   client id, redirect uri and code challenge.
 - **Dynamic client registration** is open (as MCP requires) but every `redirect_uri`
-  must match an allowlisted prefix *and* a strict suffix (`[A-Za-z0-9_-]{1,128}`).
-  Default allowlist: the six Google account-linking callback hosts. Registration is
-  rate-limited per IP and capped in total.
+  must be either exactly an allowlisted prefix or that prefix plus a strict suffix
+  (`[A-Za-z0-9_-]{1,128}`, full match, CR/LF/NUL rejected). Default allowlist: the six
+  Google account-linking callback hosts. Registration is rate-limited per successful
+  registration per IP and capped in total; invalid registrations do not consume quota.
+- **Cross-client isolation**: a code, refresh token or rotated-token tombstone is only
+  consumed/revoked by the client it was issued to. Foreign attempts get a generic
+  `invalid_grant` and never affect the owner's tokens. `used_refresh` tombstones record
+  their owner; only revoked/rotated *refresh* tokens are tombstoned (revoking an access
+  token does not).
+- **Code replay**: reusing a redeemed authorization code returns `invalid_grant` and
+  revokes the access/refresh tokens minted from it (RFC 6749 §4.1.2).
+- **Per-request deadline** (`SMMCP_REQUEST_TIMEOUT`, 20 s) bounds the whole request, so
+  a slow-loris trickling headers cannot hold a connection open.
 - Consent page is gated by the **owner password**, compared with
   `secrets.compare_digest`, served with `Cache-Control: no-store`, `X-Frame-Options:
   DENY`, a restrictive CSP, `X-Content-Type-Options: nosniff`, `Referrer-Policy:
   no-referrer`. Its one HTML input (`client_name`) is escaped; nothing else from the
   request is rendered.
 - Consent transactions: random 192-bit ids, TTL, single-use atomic pop (two concurrent
-  submissions cannot mint two codes), 5 wrong passwords burn the transaction, plus
-  per-IP and global sliding-window limits on wrong passwords.
+  submissions cannot mint two codes); the attempt counter is incremented atomically
+  under the pending lock (5 wrong passwords burn the transaction, the 6th attempt gets
+  429), plus per-IP and global sliding-window limits on wrong passwords. Behind a
+  loopback reverse proxy set `SMMCP_TRUST_PROXY=1` so the per-IP limit keys on
+  `X-Forwarded-For` (Tailscale Funnel) instead of 127.0.0.1.
+- The consent page is rendered in a single pass, so a client name containing a
+  placeholder token cannot inject into the error block. `Retry-After` is sent with 429.
 - Tokens: 256-bit random; stored in `state.json` as **sha256(token)** so a copied state
   file cannot be replayed. Access TTL 1 h, refresh TTL 30 d with **rotation**;
   presenting a rotated refresh token again revokes the whole token family for that
@@ -49,8 +64,14 @@ Out of scope for this server: the Supermemory binary itself, the network path/TL
 - **Revocation**: RFC 7009 `POST /revoke` lets the owning client revoke an access or
   refresh token (client authentication required). Revoked refresh tokens are tombstoned
   like rotated ones, so a later replay still triggers family revocation.
-- `state.json` is written atomically with mode 0600 inside a 0700 directory; codes,
-  tokens and refresh tombstones are pruned on load and on every mutation.
+- `state.json` is written atomically with mode 0600 inside a 0700 directory (created
+  0700); `audit.jsonl` is created 0600 and every line is valid JSON (fields are bounded
+  before serialisation); codes, tokens and tombstones are pruned on load and on every
+  mutation. Corrupt/non-numeric timestamps in state degrade to "expired" instead of
+  crashing startup.
+- Namespaces, document ids and `memory_list.type` are validated against a strict
+  segment pattern before being URL-quoted into Supermemory REST paths (no `..`/`%2F`
+  traversal; `memory_list.type` is an enum).
 - The MCP endpoint requires a valid bearer token; missing/invalid gets 401 with
   `WWW-Authenticate: Bearer resource_metadata=…`.
 - Tool inputs are validated; response sizes are capped; Supermemory REST calls happen
@@ -71,10 +92,20 @@ Out of scope for this server: the Supermemory binary itself, the network path/TL
   the service.
 - **Owner password is a plaintext file** (`/etc/smmcp/owner-password`, root:smmcp 640).
   It is a single shared secret for all clients; rotate it with the helper command.
+- **`client_secret`s are stored in `state.json`** (needed to authenticate clients);
+  they are not hashed the way tokens are. A leaked state file lets the holder use
+  registered clients' credentials until those clients are removed.
+- **`SMMCP_TRUST_PROXY=1` trusts `X-Forwarded-For`** from loopback peers only. Enable it
+  only when a reverse proxy you control (Tailscale Funnel / nginx) sits in front and
+  overwrites the header; if the listener is exposed directly, leave it off.
 - **journald logs request lines** including OAuth query strings (`state`,
   `code_challenge`) — not `code`, not tokens, not tool payloads.
 - **Audit log is metadata only** (tool, namespace, ok, byte size). No content is logged.
 - **Rate limits are in-memory**: a restart clears them.
+- **The secret guard is best-effort**: it matches common key/credential shapes on the
+  content of a single call. A secret split across two calls, encoded, or written in an
+  unusual format is not detected; treat the memory store as private data and do not
+  store credentials in it at all.
 - **The owner password gate protects issuance, not usage**: whoever holds a valid access
   or refresh token can use the tools until revocation.
 - **Single process, single store**: state is a JSON file; no HA/replication.
@@ -94,6 +125,9 @@ Out of scope for this server: the Supermemory binary itself, the network path/TL
       `CapabilityBoundingSet` (see `deploy/smmcp.service`).
 - [ ] `SMMCP_ALLOWED_REDIRECT_PREFIXES` lists only the callback prefixes of the clients
       you actually use.
+- [ ] `SMMCP_TRUST_PROXY=1` only when the listener is reachable exclusively via the
+      loopback reverse proxy (Tailscale Funnel); otherwise leave it at 0.
+- [ ] `SUPERMEMORY_BASE_URL` is loopback (the server logs a warning at startup otherwise).
 - [ ] `tailscale funnel status` shows no other public handler.
 - [ ] Review `journalctl -u smmcp` and `audit.jsonl` occasionally for unexpected tool
       calls or `refresh_replay` lines.
