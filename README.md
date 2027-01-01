@@ -1,5 +1,8 @@
 # sm-oauth-mcp
 
+[![ci](https://github.com/imdeener/sm-oauth-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/imdeener/sm-oauth-mcp/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **Self-hosted Supermemory as a remote MCP server for web AI clients** (tested with Gemini
 Connected Apps). One Python 3 file, standard library only.
 
@@ -155,7 +158,18 @@ SELFTEST_LOCKOUT=1 python3 selftest.py http://127.0.0.1:7699 /tmp/smmcp-test/own
 The lockout test burns a consent txn with 5 wrong passwords, so run the test instance
 with the raised `SMMCP_MAX_FAILS_*` values above (or wait 10 minutes between runs).
 The 3rd argument (Supermemory key file) enables the probe-namespace cleanup via
-`http://127.0.0.1:6767/ns/<probe>`.
+`http://127.0.0.1:6767/ns/<probe>`; the optional 5th argument overrides that cleanup
+base URL.
+
+CI (`.github/workflows/ci.yml`) runs the same selftest against
+`ci/stub_supermemory.py`, an in-memory stand-in for the Supermemory REST API that needs
+no real Supermemory install, then runs `ci/chunked_probe.py` — a full OAuth flow whose
+final MCP `initialize` request is sent with `Transfer-Encoding: chunked` (the shape
+Google's client uses). Run the stub locally the same way:
+
+```bash
+python3 ci/stub_supermemory.py --port 6767 --key test-key &
+```
 
 ## Security
 
