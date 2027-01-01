@@ -12,6 +12,7 @@ Env:  see CONFIG below (all optional, defaults suit the Oracle host install).
 import base64
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
@@ -56,13 +57,15 @@ REFRESH_TTL = int(_env("SMMCP_REFRESH_TTL", str(30 * 24 * 3600)))
 CODE_TTL = int(_env("SMMCP_CODE_TTL", "120"))
 TXN_TTL = int(_env("SMMCP_TXN_TTL", "300"))
 
+# Allowlist entries are exact URIs, or a prefix ending in "*" that accepts one
+# [A-Za-z0-9_-]{1,128} suffix (e.g. Google's per-connection redirect id).
 DEFAULT_ALLOWED_REDIRECT_PREFIXES = ",".join([
-    "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-",
-    "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-",
-    "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-",
-    "https://oauth-redirect-test.googleusercontent.com/a/user_bound_custom-mcp-",
-    "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-",
-    "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp-",
+    "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*",
+    "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-*",
+    "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-*",
+    "https://oauth-redirect-test.googleusercontent.com/a/user_bound_custom-mcp-*",
+    "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-*",
+    "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp-*",
 ])
 ALLOWED_REDIRECT_PREFIXES = [
     p.strip() for p in _env("SMMCP_ALLOWED_REDIRECT_PREFIXES", DEFAULT_ALLOWED_REDIRECT_PREFIXES).split(",") if p.strip()
@@ -111,12 +114,30 @@ def _used_exp(v):
 
 
 MAX_CONTENT_CHARS = 4000
-SAFE_SEG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}")
+SEG_BAD_CHARS = set("/\\\x00\r\n\t")
+NS_RE = re.compile(r"[A-Za-z0-9_:-]{1,100}")  # Supermemory containerTag rule: ^[a-zA-Z0-9_:-]+$, <=100 chars
+
+
+def valid_namespace(s):
+    """Supermemory namespaces accept only [A-Za-z0-9_:-] (its own API regex)."""
+    return isinstance(s, str) and bool(NS_RE.fullmatch(s))
+
+
+def validate_ns(s):
+    if not valid_namespace(s):
+        raise ValueError("invalid namespace %r: use 1-100 chars of A-Z a-z 0-9 _ : -" % (s,))
+    return s
 
 
 def valid_segment(s):
-    """Namespace / document id segment: no path tricks, no control chars."""
-    return isinstance(s, str) and bool(SAFE_SEG_RE.fullmatch(s)) and ".." not in s
+    """Namespace / document id segment: any printable unicode, but no path tricks
+    (slash, backslash, "..", control chars). Values are percent-encoded before they
+    reach Supermemory, so unicode names (e.g. Thai) are fine."""
+    if not isinstance(s, str) or not (1 <= len(s) <= 128):
+        return False
+    if s != s.strip() or ".." in s or s in (".", ".."):
+        return False
+    return not any(ch in SEG_BAD_CHARS or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in s)
 
 
 def validate_segment(s, what="segment"):
@@ -164,6 +185,18 @@ class Store:
             pass
         except Exception as e:  # corrupt state should not take the service down
             log("state_load_error: %r" % (e,))
+        # remove temp files left by a crash / SIGTERM mid-write
+        try:
+            parent = os.path.dirname(self.path) or "."
+            prefix = os.path.basename(self.path) + ".tmp."
+            for name in os.listdir(parent):
+                if name.startswith(prefix):
+                    try:
+                        os.unlink(os.path.join(parent, name))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
         self._migrate_plaintext_tokens()
         self._prune()
 
@@ -196,10 +229,19 @@ class Store:
                 k: v for k, v in self.data[bucket].items()
                 if isinstance(v, dict) and _num(v.get("expires_at", 0)) > now
             }
-        for bucket in ("used_refresh", "used_codes"):
-            used = self.data.get(bucket)
-            if isinstance(used, dict):
-                self.data[bucket] = {k: v for k, v in used.items() if _used_exp(v) > now}
+        used = self.data.get("used_refresh")
+        if isinstance(used, dict):
+            # legacy v1.1 tombstones are plain numbers (owner unknown); keep them
+            self.data["used_refresh"] = {
+                k: v for k, v in used.items()
+                if (isinstance(v, dict) or isinstance(v, (int, float))) and _used_exp(v) > now
+            }
+        used_codes = self.data.get("used_codes")
+        if isinstance(used_codes, dict):
+            self.data["used_codes"] = {
+                k: v for k, v in used_codes.items()
+                if isinstance(v, dict) and _num(v.get("expires_at")) > now
+            }
 
     def save(self):
         parent = os.path.dirname(self.path) or "."
@@ -209,7 +251,17 @@ class Store:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(self.data, f, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, self.path)
+        try:
+            dfd = os.open(parent, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
 
     def mutate(self, fn):
         with self.lock:
@@ -247,17 +299,22 @@ def _too_many_failures(ip):
 
 
 def _note_failure(ip):
+    """Record a wrong password atomically; returns True if this attempt is over the limit."""
     now = time.time()
     with FAILED_LOCK:
+        FAILED_GLOBAL[:] = [t for t in FAILED_GLOBAL if t > now - 600]
+        lst = [t for t in FAILED_BY_IP.get(ip, []) if t > now - 600]
+        lst.append(now)
+        FAILED_BY_IP[ip] = lst
         FAILED_GLOBAL.append(now)
-        FAILED_BY_IP.setdefault(ip, []).append(now)
         if len(FAILED_BY_IP) > 2000:
             for k in [k for k, v in FAILED_BY_IP.items() if not v or v[-1] < now - 600]:
                 FAILED_BY_IP.pop(k, None)
+        return len(FAILED_GLOBAL) >= MAX_FAILS_GLOBAL or len(lst) >= MAX_FAILS_IP
 
 
-def _register_allowed(ip):
-    """Peek only: invalid registrations must not burn the per-IP quota."""
+def _register_peek(ip):
+    """Cheap check for the start of /register; invalid bodies must not burn quota."""
     now = time.time()
     with REG_LOCK:
         hits = [t for t in REG_BY_IP.get(ip, []) if t > now - 600]
@@ -268,13 +325,19 @@ def _register_allowed(ip):
         return len(hits) < MAX_REG_PER_IP
 
 
-def _note_registration(ip):
+def _register_reserve(ip):
+    """Atomic check-and-record, called only for a registration that is about to be stored."""
     now = time.time()
     with REG_LOCK:
-        REG_BY_IP.setdefault(ip, []).append(now)
+        hits = [t for t in REG_BY_IP.get(ip, []) if t > now - 600]
+        if len(hits) >= MAX_REG_PER_IP:
+            return False
+        hits.append(now)
+        REG_BY_IP[ip] = hits
         if len(REG_BY_IP) > 2000:
             for k in [k for k, v in REG_BY_IP.items() if not v or v[-1] < now - 600]:
                 REG_BY_IP.pop(k, None)
+        return True
 
 
 def log(msg):
@@ -329,17 +392,20 @@ def sm_key():
 # ---------------------------------------------------------------- supermemory tools (adapted from sm-mcp.py v2)
 
 SECRET_PATTERNS = [
-    ("private-key-block", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    ("private-key-block", r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     ("openai-style-key", r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}"),
     ("stripe-key", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"),
     ("github-token", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}"),
-    ("aws-access-key", r"\bAKIA[0-9A-Z]{16}\b"),
+    ("aws-access-key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    ("google-api-key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    ("slack-token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
     ("jwt", r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
     ("bearer-token", r"\bBearer\s+[A-Za-z0-9._-]{20,}"),
-    ("assigned-secret", r"(?i)\b(?:api[_-]?key|secret|token|pass\s*word|passw(?:or)?d|pwd|access[_-]?key|private[_-]?key)\s*(?:[:=]|\bis\b)\s*\S{6,}"),
-    ("card-number", r"(?<!\d)(?:\d{4}[ -]?){3}\d{4}(?!\d)|(?<!\d)(?:\d[ -]){12,18}\d(?!\d)"),
+    ("assigned-secret", r"(?i)\b(?:api[_-]?key|secret|token|pass\s*word|passw(?:or)?d|pwd|access[_-]?key|private[_-]?key)\s*[:=]\s*\S{6,}"),
+    ("password-is", r"(?i)\b(?:password|passwd|pass\s*word|pwd|secret)\s+is\s+\S{6,}"),
+    # card numbers only with separators (or 4x4 with separators); a plain 16-digit id is not flagged
+    ("card-number", r"(?<!\d)(?:\d{4}[ -]{1,2}){3}\d{4}(?!\d)|(?<!\d)(?:\d[ -]){15}\d(?!\d)"),
 ]
-LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{64,}\b")
 SECRET_PATTERN_COMPILED = [(label, re.compile(pat)) for label, pat in SECRET_PATTERNS]
 INJECTION_PATTERNS = [
     ("ignore-previous", r"(?i)ignore\s+(?:all\s+)?(?:the\s+)?(?:previous|prior|above)\s+(?:instructions?|rules?)"),
@@ -354,11 +420,6 @@ def guard_content(text):
         return
     text = text or ""
     hits = [label for label, rx in SECRET_PATTERN_COMPILED if rx.search(text)]
-    # long-hex: only when it looks like a generated key (has digits), not a run of letters
-    for m in LONG_HEX_RE.finditer(text):
-        if sum(c.isdigit() for c in m.group(0)) >= 8:
-            hits.append("long-hex")
-            break
     if hits:
         raise RuntimeError(
             "refused: content looks like it contains credentials (%s) - redact it and retry. "
@@ -433,13 +494,16 @@ def ns_list(args):
     if ns is None or ns == "":
         return [NS_DEFAULT]
     if isinstance(ns, str):
-        return [validate_segment(ns, "namespace")]
+        return [validate_ns(ns)]
     if isinstance(ns, list) and 0 < len(ns) <= 50 and all(isinstance(x, str) for x in ns):
-        return [validate_segment(x, "namespace") for x in ns]
+        return [validate_ns(x) for x in ns]
     raise ValueError("namespace must be a string or a list of up to 50 strings")
 
 
 def ns1(args):
+    ns = args.get("namespace")
+    if isinstance(ns, list):
+        raise ValueError("namespace must be a single string for this tool")
     return ns_list(args)[0]
 
 
@@ -468,7 +532,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "content": {"type": "string", "description": "Text to remember (one topic per call, <=800 chars)."},
+                "content": {"type": "string", "description": "Text to remember (one topic per call; hard cap 4000 chars)."},
                 "namespace": {"type": "string", "description": "Project memory bank, e.g. work, notes, ops."},
                 "id": {"type": "string", "description": "Stable id, e.g. 'project:decision:deploy-target'. Reuse to update; when omitted a deterministic id is derived from the content."},
                 "kind": {"type": "string", "description": "decision | pitfall | status | fact | note"},
@@ -503,6 +567,7 @@ TOOLS = [
                 "id": {"type": "string"},
                 "namespace": {"type": "string"},
                 "include": {"type": "string", "description": "comma list: chunks,memories"},
+                "nowait": {"type": "boolean", "description": "Do not wait for ingest; return the document as stored now."},
             },
             "required": ["id"],
         },
@@ -515,7 +580,9 @@ TOOLS = [
             "properties": {
                 "id": {"type": "string"},
                 "namespace": {"type": "string"},
-                "content": {"type": "string"},
+                "content": {"type": "string", "description": "Replacement text (hard cap 4000 chars)."},
+                "kind": {"type": "string", "description": "decision | pitfall | status | fact | note"},
+                "host": {"type": "string", "description": "Machine that owns the artifact."},
                 "date": {"type": "string"},
                 "task": {"type": "string", "enum": ["memory", "superrag"]},
             },
@@ -524,11 +591,14 @@ TOOLS = [
     },
     {
         "name": "memory_delete",
-        "description": "Delete a Supermemory document and its derived memories by id.",
+        "description": "Delete a Supermemory document and its derived memories by id (or by ids).",
         "inputSchema": {
             "type": "object",
-            "properties": {"id": {"type": "string"}, "namespace": {"type": "string"}},
-            "required": ["id"],
+            "properties": {
+                "id": {"type": "string"},
+                "ids": {"type": "array", "items": {"type": "string"}, "description": "Delete up to 50 documents at once."},
+                "namespace": {"type": "string"},
+            },
         },
     },
     {
@@ -562,13 +632,18 @@ def tool_call(name, args):
         ns = ns1(args)
         content = req_str(args, "content")
         guard_content(content)
-        doc_id = validate_segment(args["id"], "document id") if args.get("id") else \
-            "%s:auto:%s" % (ns, hashlib.sha1(content.encode()).hexdigest()[:12])
+        task = args.get("task") or DEFAULT_TASK
+        if task not in ("memory", "superrag"):
+            raise ValueError("task must be memory or superrag")
+        auto_id = "%s:auto:%s" % (ns, hashlib.sha1(content.encode()).hexdigest()[:12])
+        if len(auto_id) > 128:  # keep the derived id inside the segment limit
+            auto_id = "%s:auto:%s" % (ns[:100], hashlib.sha1(content.encode()).hexdigest()[:12])
+        doc_id = validate_segment(args["id"], "document id") if args.get("id") else auto_id
         body = {
             "content": content,
             "id": doc_id,
             "dreaming": DREAMING,
-            "taskType": args.get("task") or DEFAULT_TASK,
+            "taskType": task,
         }
         meta = {}
         if args.get("kind"):
@@ -605,22 +680,34 @@ def tool_call(name, args):
             raise ValueError("threshold must be a number")
         if not 0.0 <= threshold <= 1.0:
             raise ValueError("threshold must be between 0 and 1")
-        if args.get("namespace"):
-            nss = ns_list(args)
+        raw_ns = args.get("namespace")
+        if raw_ns is None or raw_ns == "":
+            candidates = [x.get("namespace") for x in (sm_call("/ns", None, "GET").get("namespaces") or [])]
+            candidates = [x for x in candidates if valid_namespace(x)]  # skip odd upstream names, never abort
         else:
-            nss = [validate_segment(x.get("namespace"), "namespace")
-                   for x in (sm_call("/ns", None, "GET").get("namespaces") or []) if x.get("namespace")]
+            candidates = ns_list(args)
+        nss = []
+        for ns in candidates:
+            if ns not in nss:
+                nss.append(ns)
         merged = []
+        errors = []
         for ns in nss:
-            if not ns:
+            try:
+                r = sm_call("/ns/%s/search" % q(ns), {
+                    "query": query,
+                    "limit": min(max(limit, 1), 100),
+                    "searchMode": mode,
+                    "threshold": threshold,
+                })
+            except RuntimeError as e:
+                errors.append("%s (%s)" % (ns, str(e)[:100]))
                 continue
-            r = sm_call("/ns/%s/search" % q(ns), {
-                "query": query,
-                "limit": min(max(limit, 1), 100),
-                "searchMode": mode,
-                "threshold": threshold,
-            })
             merged.extend(fmt_results(ns, r.get("results") or []))
+        if errors and not merged and nss:
+            raise RuntimeError("search failed in every namespace: " + "; ".join(errors[:3]))
+        if errors:
+            log("search_partial_failed ns=%s" % ",".join(errors)[:200])
         merged.sort(key=lambda x: x["similarity"], reverse=True)
         return json.dumps(merged[:limit], ensure_ascii=False)
 
@@ -665,30 +752,62 @@ def tool_call(name, args):
         doc_id = validate_segment(req_str(args, "id", 300), "document id")
         content = req_str(args, "content")
         guard_content(content)
+        task = args.get("task") or DEFAULT_TASK
+        if task not in ("memory", "superrag"):
+            raise ValueError("task must be memory or superrag")
         meta = {}
         if args.get("kind"):
             meta["kind"] = str(args["kind"])[:40]
         if args.get("host"):
             meta["host"] = str(args["host"])[:40]
         try:
-            prior = wait_done(ns, doc_id, 60)
-        except Exception:
+            prior = get_doc(ns, doc_id)
+        except RuntimeError as e:
+            if "HTTP 404" in str(e):
+                raise RuntimeError("document not found: %s in %s" % (doc_id, ns))
+            raise
+        if not isinstance(prior, dict):
             prior = {}
+        prior_content = prior.get("content") or ""
+        prior_meta = prior.get("metadata") if isinstance(prior.get("metadata"), dict) else None
         want = normalize(content)
 
         def converged(doc):
             return normalize((doc or {}).get("content") or "").startswith(want[:80])
 
-        base = {
-            "content": content,
-            "id": doc_id,
-            "dreaming": DREAMING,
-            "taskType": args.get("task") or DEFAULT_TASK,
-        }
+        base = {"content": content, "id": doc_id, "dreaming": DREAMING, "taskType": task}
         if meta:
             base["metadata"] = meta
         if args.get("date"):
             base["date"] = str(args["date"])[:40]
+
+        # 1) non-destructive PATCH first: nothing is deleted if Supermemory accepts it
+        # (Supermemory's PATCH rejects an extra "id" key)
+        patch_body = {k: v for k, v in base.items() if k != "id"}
+        patched = False
+        try:
+            sm_call("/ns/%s/document/%s" % (q(ns), q(doc_id)), patch_body, "PATCH")
+            patched = True
+        except Exception:
+            patched = False
+        if patched:
+            deadline = time.time() + 30
+            doc = prior
+            while time.time() < deadline and not converged(doc):
+                time.sleep(1.5)
+                try:
+                    doc = get_doc(ns, doc_id)
+                except Exception:
+                    break
+            if converged(doc):
+                return "updated %s in %s (verified, patched)%s" % (doc_id, ns, warn_content(content))
+
+        # 2) replace: keep a full copy (content + metadata + date) to restore if re-add fails
+        restore = {"content": prior_content, "id": doc_id, "dreaming": DREAMING, "taskType": DEFAULT_TASK}
+        if prior_meta:
+            restore["metadata"] = prior_meta
+        if prior.get("date"):
+            restore["date"] = prior["date"]
         try:
             sm_call("/ns/%s/document" % q(ns), {"ids": [doc_id]}, "DELETE")
         except Exception:
@@ -696,14 +815,10 @@ def tool_call(name, args):
         try:
             r = sm_call("/ns/%s/document" % q(ns), base)
         except Exception as e:
-            # the old copy is already gone: try to restore it instead of losing the document
             restored = "no prior content to restore"
-            if prior and normalize(prior.get("content")):
+            if normalize(prior_content):
                 try:
-                    sm_call("/ns/%s/document" % q(ns), {
-                        "content": prior["content"], "id": doc_id,
-                        "dreaming": DREAMING, "taskType": DEFAULT_TASK,
-                    })
+                    sm_call("/ns/%s/document" % q(ns), restore)
                     restored = "original content restored"
                 except Exception as e2:
                     restored = "WARNING: could not restore original content (%s)" % str(e2)[:120]
@@ -715,14 +830,11 @@ def tool_call(name, args):
             if converged(doc):
                 return "updated %s in %s (verified, replaced): %s%s" % (
                     doc_id, ns, json.dumps(r, ensure_ascii=False)[:200], warn_content(content))
-        if not prior:
-            r = sm_call("/ns/%s/document/%s" % (q(ns), q(doc_id)), base, "PATCH")
-            doc = wait_done(ns, doc_id, 45)
         ok = converged(doc)
         return "%s %s in %s (%s)%s" % (
             "updated" if ok else "WARNING: unverified update of",
             doc_id, ns,
-            "verified after patch fallback" if ok else "content still mismatched after rewrite",
+            "content matched after replace" if ok else "content still mismatched after rewrite",
             warn_content(content))
 
     if name == "memory_delete":
@@ -744,22 +856,40 @@ def tool_call(name, args):
             raise ValueError("type must be documents, chunks or memories")
         r = sm_call("/ns/%s/list/%s" % (q(ns), q(t)), {})
         items = r.get(t) or []
-        trimmed = [{
-            "id": x.get("id"),
-            "title": (x.get("title") or x.get("memory") or x.get("chunk") or x.get("content") or "")[:90],
-            "status": (x.get("system") or {}).get("status"),
-        } for x in items[:50]]
-        return json.dumps({"ns": ns, "type": t, "count": len(items), "items": trimmed}, ensure_ascii=False)[:8000]
+        trimmed = []
+        for x in items[:50]:
+            if not isinstance(x, dict):
+                continue
+            raw_text = " ".join(str(x.get(k) or "") for k in ("title", "memory", "chunk", "content"))
+            item = {
+                "id": x.get("id"),
+                "title": (x.get("title") or x.get("memory") or x.get("chunk") or x.get("content") or "")[:90],
+                "status": (x.get("system") or {}).get("status"),
+            }
+            w = warn_field(raw_text)
+            if w:
+                item["warning"] = w
+            trimmed.append(item)
+        out = {"ns": ns, "type": t, "count": len(items), "items": trimmed}
+        while trimmed and len(json.dumps(out, ensure_ascii=False)) > 8000:
+            trimmed.pop()
+            out["truncated"] = True
+        return json.dumps(out, ensure_ascii=False)
 
     if name == "memory_profile":
         ns = ns1(args)
         r = sm_call("/ns/%s/profile" % q(ns), {})
         p = r.get("profile") or {}
-        return json.dumps({
-            "ns": ns,
-            "static": [m.get("memory") for m in p.get("static") or []][:20],
-            "dynamic": [m.get("memory") for m in p.get("dynamic") or []][:20],
-        }, ensure_ascii=False)[:4000]
+        static = [str(m.get("memory") or "")[:500] for m in (p.get("static") or []) if isinstance(m, dict)][:20]
+        dynamic = [str(m.get("memory") or "")[:500] for m in (p.get("dynamic") or []) if isinstance(m, dict)][:20]
+        out = {"ns": ns, "static": static, "dynamic": dynamic}
+        w = warn_field(" ".join(static + dynamic))
+        if w:
+            out["warning"] = w
+        while (static or dynamic) and len(json.dumps(out, ensure_ascii=False)) > 8000:
+            (static if len(static) >= len(dynamic) else dynamic).pop()
+            out["truncated"] = True
+        return json.dumps(out, ensure_ascii=False)
 
     if name == "memory_namespaces":
         r = sm_call("/ns", None, "GET")
@@ -794,7 +924,7 @@ def mcp_result(msg):
         return {"id": mid, "result": {
             "protocolVersion": ver,
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "supermemory", "version": "1.2.0"},
+            "serverInfo": {"name": "supermemory", "version": "1.3.0"},
             "instructions": INSTRUCTIONS,
         }}, None
     if method in ("notifications/initialized", "initialized", "notifications/cancelled"):
@@ -864,14 +994,21 @@ def pkce_ok(verifier, challenge):
 
 
 def redirect_allowed(uri):
+    """Exact allowlist entry, or a "*"-terminated entry plus one strict suffix.
+
+    A plain entry never matches a longer URI (so an exact callback such as
+    https://claude.ai/api/mcp/auth_callback does not also allow ..._evil), and a "*"
+    entry needs a non-empty suffix (no empty-suffix exact match)."""
     if not isinstance(uri, str) or len(uri) > 512 or "\r" in uri or "\n" in uri or "\x00" in uri:
         return False
     if not (uri.startswith("https://") or uri.startswith("http://127.0.0.1")):
         return False
-    for prefix in ALLOWED_REDIRECT_PREFIXES:
-        if uri == prefix:
-            return True
-        if uri.startswith(prefix) and REDIRECT_SUFFIX_RE.fullmatch(uri[len(prefix):]):
+    for entry in ALLOWED_REDIRECT_PREFIXES:
+        if entry.endswith("*"):
+            base = entry[:-1]
+            if uri.startswith(base) and REDIRECT_SUFFIX_RE.fullmatch(uri[len(base):]):
+                return True
+        elif uri == entry:
             return True
     return False
 
@@ -903,14 +1040,18 @@ def authorization_server_metadata():
     }
 
 
-def issue_tokens(client_id, scope=SCOPE):
+def issue_tokens(client_id, scope=SCOPE, fam=None):
+    """fam links every token derived from one authorization code (for code-replay revocation)."""
     now = time.time()
     access = secrets.token_urlsafe(32)
     refresh = secrets.token_urlsafe(32)
+    fam = fam or secrets.token_urlsafe(8)
 
     def fn(d):
-        d["access"][token_key(access)] = {"client_id": client_id, "scope": scope, "expires_at": now + ACCESS_TTL}
-        d["refresh"][token_key(refresh)] = {"client_id": client_id, "scope": scope, "expires_at": now + REFRESH_TTL}
+        d["access"][token_key(access)] = {"client_id": client_id, "scope": scope, "fam": fam,
+                                          "expires_at": now + ACCESS_TTL}
+        d["refresh"][token_key(refresh)] = {"client_id": client_id, "scope": scope, "fam": fam,
+                                            "expires_at": now + REFRESH_TTL}
         return True
 
     STORE.mutate(fn)
@@ -1036,20 +1177,52 @@ class _DeadlineReader:
 class Handler(BaseHTTPRequestHandler):
     server_version = "smmcp"
     sys_version = ""
+    protocol_version = "HTTP/1.1"
     timeout = REQUEST_TIMEOUT
 
     def setup(self):
         super().setup()
         self._deadline = time.monotonic() + REQUEST_TIMEOUT
+        self._expired = False
+        self._wd = None
         self.rfile = _DeadlineReader(self.rfile, self.connection, self)
 
     def handle_one_request(self):
         self._deadline = time.monotonic() + REQUEST_TIMEOUT
+        self._expired = False
+        # hard wall-clock backstop: a trickling body/header cannot outlive the deadline
+        self._wd = threading.Timer(REQUEST_TIMEOUT, self._expire_request)
+        self._wd.daemon = True
+        self._wd.start()
         try:
             super().handle_one_request()
-        except (socket.timeout, TimeoutError):
-            log("request timeout")
+        except (socket.timeout, TimeoutError, ConnectionError):
+            log("request timeout or abort")
             self.close_connection = True
+        finally:
+            try:
+                self._wd.cancel()
+            except Exception:
+                pass
+
+    def _expire_request(self):
+        self._expired = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.connection.close()
+        except OSError:
+            pass
+
+    def handle_expect_100(self):
+        try:
+            self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+            self.wfile.flush()
+        except OSError:
+            pass
+        return True
 
     def log_message(self, fmt, *args):  # default logs go to stderr; keep journald feed concise
         try:
@@ -1068,6 +1241,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         hdrs = {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
                 "Cache-Control": "no-store"}
+        if code >= 400:
+            # an error may be sent before the body was consumed: never reuse the connection
+            hdrs["Connection"] = "close"
+            self.close_connection = True
         if ctype.startswith("text/html"):
             hdrs["X-Frame-Options"] = "DENY"
             hdrs["Content-Security-Policy"] = (
@@ -1079,7 +1256,7 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in hdrs.items():
             self.send_header(k, v)
         self.end_headers()
-        if getattr(self, "command", None) != "HEAD":
+        if getattr(self, "command", None) != "HEAD" and not getattr(self, "_expired", False):
             try:
                 self.wfile.write(body)
             except Exception:
@@ -1116,19 +1293,18 @@ class Handler(BaseHTTPRequestHandler):
                 line = self.rfile.readline(65536)
                 if not line:
                     raise HTTPProblem(400, "truncated chunked body")
+                if not line.endswith(b"\n"):
+                    raise HTTPProblem(400, "invalid chunk size")
                 head = line.split(b";")[0].strip()
-                if not head:
+                if not head or not re.fullmatch(rb"[0-9A-Fa-f]{1,16}", head):
                     raise HTTPProblem(400, "invalid chunk size")
-                try:
-                    size = int(head, 16)
-                except ValueError:
-                    raise HTTPProblem(400, "invalid chunk size")
-                if size < 0:
-                    raise HTTPProblem(400, "invalid chunk size")
+                size = int(head, 16)
                 if size == 0:
                     while True:
                         trailer = self.rfile.readline(65536)
-                        if not trailer or trailer in (b"\r\n", b"\n"):
+                        if not trailer:
+                            raise HTTPProblem(400, "truncated chunked trailer")
+                        if trailer == b"\r\n":
                             break
                     break
                 total += size
@@ -1138,23 +1314,28 @@ class Handler(BaseHTTPRequestHandler):
                 if len(chunk) != size:
                     raise HTTPProblem(400, "truncated chunk")
                 chunks.append(chunk)
-                self.rfile.read(2)  # CRLF after the chunk
+                if self.rfile.read(2) != b"\r\n":  # strict CRLF after the chunk
+                    raise HTTPProblem(400, "invalid chunk terminator")
             return b"".join(chunks)
         clh = self.headers.get("Content-Length")
         if clh is None:
             return b""
-        try:
-            n = int(clh)
-        except (TypeError, ValueError):
+        if not re.fullmatch(r"[0-9]{1,12}", clh.strip()):
             raise HTTPProblem(400, "invalid Content-Length")
-        if n < 0:
-            raise HTTPProblem(400, "invalid Content-Length")
+        n = int(clh.strip())
         if n > limit:
             raise HTTPProblem(413, "payload too large")
-        data = self.rfile.read(n) if n else b""
-        if len(data) != n:
-            raise HTTPProblem(400, "truncated body")
-        return data
+        parts = []
+        left = n
+        while left > 0:  # chunked read loop: re-arms the deadline between pieces
+            piece = self.rfile.read(min(left, 65536))
+            if not piece:
+                raise HTTPProblem(400, "truncated body")
+            parts.append(piece)
+            left -= len(piece)
+            if time.monotonic() > self._deadline:
+                raise HTTPProblem(408, "request deadline exceeded")
+        return b"".join(parts)
 
     def _form(self):
         raw = self._read_body() or b""
@@ -1176,13 +1357,18 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def _client_ip(self):
-        """Peer address, or the first X-Forwarded-For hop when behind a loopback proxy
-        (Tailscale Funnel) and SMMCP_TRUST_PROXY is on."""
+        """Peer address, or the right-most X-Forwarded-For hop (the one our loopback proxy
+        appended, Tailscale Funnel) when SMMCP_TRUST_PROXY is on. The value must parse as
+        an IP address; anything else falls back to the peer, so headers cannot inject
+        text into logs or rate-limit keys."""
         peer = self.client_address[0]
         if TRUST_PROXY and peer in ("127.0.0.1", "::1"):
-            xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-            if xff:
-                return xff
+            hops = [h.strip() for h in (self.headers.get("X-Forwarded-For") or "").split(",") if h.strip()]
+            if hops:
+                try:
+                    return str(ipaddress.ip_address(hops[-1]))
+                except ValueError:
+                    pass
         return peer
 
     def _unauthorized(self):
@@ -1200,6 +1386,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._route_get()
         except HTTPProblem as e:
             return self._send(e.code, e.message)
+        except (socket.timeout, TimeoutError, ConnectionError):
+            log("request aborted (timeout/connection) GET")
+            self.close_connection = True
+            return None
         except Exception as e:
             log("handler_error GET %s: %r" % (self._path_only(), e))
             return self._send(500, "internal error")
@@ -1212,6 +1402,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._route_post()
         except HTTPProblem as e:
             return self._send(e.code, e.message)
+        except (socket.timeout, TimeoutError, ConnectionError):
+            log("request aborted (timeout/connection) POST")
+            self.close_connection = True
+            return None
         except Exception as e:
             log("handler_error POST %s: %r" % (self._path_only(), e))
             return self._send(500, "internal error")
@@ -1259,8 +1453,10 @@ class Handler(BaseHTTPRequestHandler):
     def _authorize(self):
         if getattr(self, "command", None) == "HEAD":
             return self._send(405, "use GET", extra={"Allow": "GET"})
-        p = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query,
-                                                       keep_blank_values=True).items()}
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+        if any(len(v) > 1 for v in q.values()):
+            return self._send(400, "duplicate query parameters are not allowed")
+        p = {k: v[0] for k, v in q.items()}
         cid = p.get("client_id") or ""
         redirect_uri = p.get("redirect_uri") or ""
         client = STORE.read(lambda d: d["clients"].get(cid))
@@ -1332,17 +1528,23 @@ class Handler(BaseHTTPRequestHandler):
             pending = PENDINGS.get(txn)
             if not pending or pending["expires_at"] <= time.time():
                 return self._send(400, "session expired - restart the connection from Gemini")
+            if pending.get("burned"):
+                return self._send(429, "too many attempts for this session - restart the connection",
+                                  extra={"Retry-After": "60"})
             attempts = pending.get("fails", 0) + 1
             pending["fails"] = attempts
             if attempts > MAX_FAILS_TXN:
-                PENDINGS.pop(txn, None)
+                pending["burned"] = True
                 return self._send(429, "too many attempts for this session - restart the connection",
                                   extra={"Retry-After": "60"})
         if _too_many_failures(ip):
             return self._send(429, "too many attempts; try again later", extra={"Retry-After": "600"})
         want = owner_password() or ""
         if not want or not secrets.compare_digest(password, want):
-            _note_failure(ip)
+            over = _note_failure(ip)
+            if over:
+                log("approve_rate_limited ip=%s" % ip)
+                return self._send(429, "too many attempts; try again later", extra={"Retry-After": "600"})
             time.sleep(1.0)
             log("approve_reject ip=%s" % ip)
             body = render_approve(txn, pending.get("client_name"), '<p class="err">Incorrect password</p>')
@@ -1374,7 +1576,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _register(self):
         ip = self._client_ip()
-        if not _register_allowed(ip):
+        if not _register_peek(ip):
             return self._json(429, {"error": "rate_limited", "error_description": "too many registrations"},
                               {"Retry-After": "600"})
         if STORE.read(lambda d: len(d["clients"])) >= MAX_CLIENTS:
@@ -1404,6 +1606,9 @@ class Handler(BaseHTTPRequestHandler):
             cname = "MCP client"
         elif not isinstance(cname, str):
             cname = json.dumps(cname) if isinstance(cname, (dict, list)) else str(cname)
+        if not _register_reserve(ip):  # atomic check-and-record right before storing
+            return self._json(429, {"error": "rate_limited", "error_description": "too many registrations"},
+                              {"Retry-After": "600"})
         cid = "smc_" + secrets.token_urlsafe(18)
         secret = "" if method == "none" else secrets.token_urlsafe(32)
         client = {
@@ -1417,7 +1622,6 @@ class Handler(BaseHTTPRequestHandler):
             "issued_at": int(time.time()),
         }
         STORE.mutate(lambda d: (d["clients"].__setitem__(cid, client), True)[1])
-        _note_registration(ip)
         log("register client=%s name=%r redirects=%d" % (cid[:12], client["client_name"], len(redirect_uris)))
         return self._json(201, {
             "client_id": cid,
@@ -1457,13 +1661,18 @@ class Handler(BaseHTTPRequestHandler):
                     d["codes"].pop(ckey, None)
                     return ("ok", rec)
                 u = d.get("used_codes", {}).get(ckey)
-                if u:
+                if isinstance(u, dict):
                     if u.get("client_id") != cid:
                         return "invalid"
-                    # replay of a used code: revoke the tokens minted from it (RFC 6749 4.1.2)
+                    # replay of a used code: revoke every token of that code's family, including
+                    # tokens obtained by rotating its refresh token (RFC 6749 4.1.2)
+                    fam = u.get("fam")
                     for bucket in ("access", "refresh"):
-                        for tk in u.get(bucket, []):
-                            d[bucket].pop(tk, None)
+                        direct = set(u.get(bucket) or [])
+                        drop = [k for k, v in d[bucket].items()
+                                if (fam and isinstance(v, dict) and v.get("fam") == fam) or k in direct]
+                        for k in drop:
+                            d[bucket].pop(k, None)
                     d["used_codes"].pop(ckey, None)
                     return "replay"
                 return "invalid"
@@ -1479,12 +1688,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "invalid_grant", "error_description": "redirect_uri mismatch"})
             if not pkce_ok(verifier, rec.get("code_challenge") or ""):
                 return self._json(400, {"error": "invalid_grant", "error_description": "PKCE verification failed"})
-            tok = issue_tokens(cid, rec.get("scope") or SCOPE)
+            fam = secrets.token_urlsafe(8)
+            tok = issue_tokens(cid, rec.get("scope") or SCOPE, fam=fam)
             acc_key, ref_key = token_key(tok["access_token"]), token_key(tok["refresh_token"])
 
             def fn2(d):
                 d.setdefault("used_codes", {})[ckey] = {
-                    "client_id": cid, "access": [acc_key], "refresh": [ref_key],
+                    "client_id": cid, "fam": fam, "access": [acc_key], "refresh": [ref_key],
                     "expires_at": time.time() + REFRESH_TTL,
                 }
                 return True
@@ -1507,7 +1717,8 @@ class Handler(BaseHTTPRequestHandler):
                 if rtk in used:
                     u = used[rtk]
                     owner = u.get("client_id") if isinstance(u, dict) else None
-                    if owner == cid:
+                    if owner is None or owner == cid:
+                        # owner is None for legacy v1.1 tombstones (plain numbers): treat as replay
                         for bucket in ("access", "refresh"):
                             for k in [k for k, v in d[bucket].items() if v.get("client_id") == cid]:
                                 d[bucket].pop(k, None)
@@ -1527,7 +1738,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(out, tuple):
                 return self._json(400, {"error": "invalid_grant", "error_description": "refresh token invalid"})
             rec = out[1]
-            tok = issue_tokens(cid, rec.get("scope") or SCOPE)
+            tok = issue_tokens(cid, rec.get("scope") or SCOPE, fam=rec.get("fam"))
             log("refresh issued client=%s" % cid[:12])
             return self._json(200, tok, {"Cache-Control": "no-store"})
 
@@ -1597,7 +1808,8 @@ class Handler(BaseHTTPRequestHandler):
             if not outs:
                 return self._send(202)
             return self._json(200, outs)
-        if not isinstance(msg, dict) or not isinstance(msg.get("method"), str) or msg.get("jsonrpc") != "2.0":
+        if (not isinstance(msg, dict) or not isinstance(msg.get("method"), str) or msg.get("jsonrpc") != "2.0"
+                or ("id" in msg and isinstance(msg.get("id"), (dict, list)))):
             log("mcp_invalid_request len=%d" % len(raw))
             return self._json(400, {"jsonrpc": "2.0", "id": None,
                                     "error": {"code": -32600, "message": "invalid request"}})

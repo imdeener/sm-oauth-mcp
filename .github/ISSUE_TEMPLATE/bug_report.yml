@@ -39,4 +39,4 @@ body:
     attributes:
       label: Selftest
       options:
-        - label: selftest.py (87 checks) passes against this build
+        - label: selftest.py (109 checks) passes against this build

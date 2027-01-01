@@ -132,7 +132,7 @@ All via environment (`/etc/smmcp/sm-mcp.env`). See `deploy/sm-mcp.env.example`.
 | `SMMCP_OWNER_FILE` | `/etc/smmcp/owner-password` | owner password (file) |
 | `SUPERMEMORY_BASE_URL` | `http://127.0.0.1:6767` | Supermemory REST base |
 | `SUPERMEMORY_KEY_FILE` | `/etc/smmcp/supermemory-key` | Supermemory bearer key file |
-| `SMMCP_ALLOWED_REDIRECT_PREFIXES` | six Google callback prefixes | comma-separated `redirect_uri` prefixes; the suffix must be `[A-Za-z0-9_-]{1,128}` (e.g. add `https://claude.ai/api/mcp/auth_callback,` for Claude.ai) |
+| `SMMCP_ALLOWED_REDIRECT_PREFIXES` | six Google callback patterns ending in `*` | comma-separated allowlist. A plain entry is an **exact** `redirect_uri` (e.g. `https://claude.ai/api/mcp/auth_callback`); an entry ending in `*` also accepts one suffix `[A-Za-z0-9_-]{1,128}` (Google's per-connection callback ids) |
 | `SMMCP_ACCESS_TTL` / `SMMCP_REFRESH_TTL` | 3600 / 30 d | token lifetimes (seconds) |
 | `SMMCP_CODE_TTL` / `SMMCP_TXN_TTL` | 120 / 300 | auth code / consent page lifetime (seconds) |
 | `SMMCP_MAX_CLIENTS` | 100 | registered-client cap |
@@ -167,15 +167,16 @@ All via environment (`/etc/smmcp/sm-mcp.env`). See `deploy/sm-mcp.env.example`.
 DCR allowlist rejections, PKCE failures, code/refresh replay, refresh-reuse family
 revocation, per-txn lockout, MCP initialize/list/call against the real Supermemory
 store, secret guard, RFC 7009 revocation, refresh-reuse family revocation, cross-client
-isolation, code-replay revocation, JSON-RPC edges, raw chunked/Content-Length abuse,
-probe-namespace cleanup (87 checks).
+isolation, code-replay revocation (incl. rotated descendants), JSON-RPC edges, raw
+chunked/Content-Length abuse, concurrent consent attempts, unicode namespaces,
+probe-namespace cleanup (109 checks).
 
 ```bash
 # on the host: temporary instance on 7699 with a local test redirect prefix
 SMMCP_PORT=7699 SMMCP_PUBLIC_URL=http://127.0.0.1:7699 \
 SMMCP_STATE=/tmp/smmcp-test/state.json SMMCP_AUDIT=/tmp/smmcp-test/audit.jsonl \
 SMMCP_OWNER_FILE=/tmp/smmcp-test/owner-pass \
-SMMCP_ALLOWED_REDIRECT_PREFIXES="http://127.0.0.1:9999/cb/,https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-" \
+SMMCP_ALLOWED_REDIRECT_PREFIXES="http://127.0.0.1:9999/cb/*,https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*" \
 SMMCP_MAX_FAILS_IP=1000 SMMCP_MAX_FAILS_GLOBAL=1000 \
 SUPERMEMORY_BASE_URL=http://127.0.0.1:6767 SUPERMEMORY_KEY_FILE=/path/to/api-key \
 nohup python3 sm_oauth_mcp.py > /tmp/smmcp-test/server.log 2>&1 &
@@ -211,6 +212,8 @@ redirect), tokens are stored hashed, and the blast radius is Supermemory content
 ## Compatibility notes
 
 - Tested with Gemini Connected Apps (custom MCP app, URL with explicit port works).
+- Two concurrent refreshes of the same refresh token are treated as reuse (one wins,
+  the family is revoked). Clients should refresh serially.
 - `/authorize` redirects back to the client with `error=…` (RFC 6749 §4.1.2.1) for
   `unsupported_response_type`, `invalid_scope` and PKCE problems; only an unknown
   `client_id` or unregistered `redirect_uri` gets a plain 400 (never redirect there).
@@ -221,6 +224,18 @@ redirect), tokens are stored hashed, and the blast radius is Supermemory content
   return `result.isError=true`.
 - `memory_get` honours `include`; `memory_get` on a missing id fails immediately (tool
   error), it no longer polls for 30 s inside the bridge.
+- `memory_update` PATCHes the document in place first and only falls back to
+  delete + re-add (with a full backup of content/metadata for restore) when the patch
+  does not converge.
+- `memory_search` across all namespaces skips namespaces that error (partial results)
+  and fails only when every namespace failed; namespace lists are de-duplicated.
+- Namespaces follow Supermemory's own rule (`[A-Za-z0-9_:-]{1,100}`) and are validated
+  locally before the REST path is built; document ids may not contain `/`, `..` or
+  control chars; `memory_list.type` is an enum (documents/chunks/memories).
+- HTTP/1.1 with `Expect: 100-continue` is answered with `100 Continue`; error responses
+  close the connection. Duplicate query parameters on `/authorize` are rejected (400).
+- `/authorize` allowlist entries ending in `*` need a non-empty suffix (no empty-suffix
+  match); plain entries match exactly (no `..._evil` suffix).
 - Google's client calls `GET /mcp` expecting nothing; the server answers 405 — that is
   accepted (the MCP spec allows it when no SSE stream is offered).
 - Google sends some `POST /mcp` bodies with `Transfer-Encoding: chunked` and no
