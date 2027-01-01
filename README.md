@@ -169,7 +169,7 @@ revocation, per-txn lockout, MCP initialize/list/call against the real Supermemo
 store, secret guard, RFC 7009 revocation, refresh-reuse family revocation, cross-client
 isolation, code-replay revocation (incl. rotated descendants), JSON-RPC edges, raw
 chunked/Content-Length abuse, concurrent consent attempts, unicode namespaces,
-probe-namespace cleanup (109 checks).
+probe-namespace cleanup (110 checks).
 
 ```bash
 # on the host: temporary instance on 7699 with a local test redirect prefix
@@ -236,6 +236,12 @@ redirect), tokens are stored hashed, and the blast radius is Supermemory content
   close the connection. Duplicate query parameters on `/authorize` are rejected (400).
 - `/authorize` allowlist entries ending in `*` need a non-empty suffix (no empty-suffix
   match); plain entries match exactly (no `..._evil` suffix).
+- The consent page CSP deliberately omits `form-action`: Chromium enforces `form-action`
+  across **every hop** of a form-POST redirect chain, and Google's account-linking relay
+  makes a second hop to a different origin, which aborts the link (stuck consent tab,
+  unused code, no `/token` call). The page stays locked down (`default-src 'none'`,
+  `style-src 'unsafe-inline'`, `frame-ancestors 'none'`, `base-uri 'none'`,
+  `X-Frame-Options: DENY`) and renders no request input besides the escaped client name.
 - Google's client calls `GET /mcp` expecting nothing; the server answers 405 — that is
   accepted (the MCP spec allows it when no SSE stream is offered).
 - Google sends some `POST /mcp` bodies with `Transfer-Encoding: chunked` and no

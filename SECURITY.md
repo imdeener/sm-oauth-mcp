@@ -61,9 +61,12 @@ Out of scope for this server: the Supermemory binary itself, the network path/TL
   limit is reached; a per-txn counter burns the transaction after 5 attempts.
 - Consent page is gated by the **owner password**, compared with
   `secrets.compare_digest`, served with `Cache-Control: no-store`, `X-Frame-Options:
-  DENY`, a restrictive CSP, `X-Content-Type-Options: nosniff`, `Referrer-Policy:
-  no-referrer`. Its one HTML input (`client_name`) is escaped; nothing else from the
-  request is rendered.
+  DENY`, a restrictive CSP (`default-src 'none'; style-src 'unsafe-inline';
+  frame-ancestors 'none'; base-uri 'none'`; `form-action` is intentionally omitted
+  because Chromium enforces it across redirect hops and the account-linking relay
+  makes a second hop to another origin, which would break linking),
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`. Its one HTML
+  input (`client_name`) is escaped; nothing else from the request is rendered.
 - Consent transactions: random 192-bit ids, TTL, single-use atomic pop (two concurrent
   submissions cannot mint two codes); the attempt counter is incremented atomically
   under the pending lock (5 wrong passwords burn the transaction, the 6th attempt gets
