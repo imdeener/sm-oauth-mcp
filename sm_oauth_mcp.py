@@ -74,24 +74,6 @@ REDIRECT_SUFFIX_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 REQUEST_TIMEOUT = int(_env("SMMCP_REQUEST_TIMEOUT", "20"))
 
 
-def _form_action():
-    """form-action sources: self + origins of every allowlisted redirect prefix (needed for
-    the 303 back to the client after the consent form POST; Chromium enforces form-action
-    across redirects)."""
-    origins = []
-    for pfx in ALLOWED_REDIRECT_PREFIXES:
-        try:
-            u = urllib.parse.urlsplit(pfx)
-            if u.scheme in ("https", "http") and u.netloc:
-                o = "%s://%s" % (u.scheme, u.netloc)
-                if o not in origins:
-                    origins.append(o)
-        except Exception:
-            pass
-    return " ".join(["'self'"] + origins)
-
-
-FORM_ACTION = _form_action()
 MAX_CLIENTS = int(_env("SMMCP_MAX_CLIENTS", "100"))
 MAX_FAILS_IP = int(_env("SMMCP_MAX_FAILS_IP", "10"))
 MAX_FAILS_GLOBAL = int(_env("SMMCP_MAX_FAILS_GLOBAL", "30"))
@@ -1247,9 +1229,12 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         if ctype.startswith("text/html"):
             hdrs["X-Frame-Options"] = "DENY"
+            # form-action is deliberately omitted: Chromium enforces it across every hop
+            # of a form-POST redirect chain, and the account-linking relay makes a second
+            # hop to another origin (the link would abort with an unused code).
             hdrs["Content-Security-Policy"] = (
-                "default-src 'none'; style-src 'unsafe-inline'; form-action %s; "
-                "frame-ancestors 'none'; base-uri 'none'" % FORM_ACTION)
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "frame-ancestors 'none'; base-uri 'none'")
         hdrs.update(extra or {})
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))

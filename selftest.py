@@ -128,16 +128,27 @@ check("approve page 200 with form", s == 200 and 'name="password"' in b and txn 
 check("approve page sends X-Frame-Options DENY + CSP frame-ancestors none",
       h.get("X-Frame-Options") == "DENY" and "frame-ancestors 'none'" in h.get("Content-Security-Policy", "")
       and h.get("X-Content-Type-Options") == "nosniff", (h.get("X-Frame-Options"), h.get("Content-Security-Policy")))
-_csp_dirs = [part.strip() for part in h.get("Content-Security-Policy", "").split(";")]
-_form_action = next((part.split()[1:] for part in _csp_dirs if part.startswith("form-action")), [])
-_form_action_hosts = {urllib.parse.urlsplit(src).hostname for src in _form_action if "://" in src}
-_google_host = urllib.parse.urlsplit(google_redirect).hostname
-check("consent CSP form-action includes redirect origins, page has no server path",
-      "'self'" in _form_action
-      and any(h == _google_host for h in _form_action_hosts)
-      and "/etc/smmcp" not in b, (_form_action, _form_action_hosts, "/etc/smmcp" in b))
+def csp_locked(csp, page):
+    """Consent-page CSP must stay locked down and must NOT contain form-action: Chromium
+    enforces form-action across every redirect hop of a form submission, so Google's
+    account-linking relay (hop 2 goes to another origin) would abort the link."""
+    directives = [" ".join(part.split()) for part in csp.split(";") if part.strip()]
+    names = {d.split()[0] for d in directives}
+    return ("form-action" not in names
+            and "default-src 'none'" in directives
+            and "frame-ancestors 'none'" in directives
+            and "base-uri 'none'" in directives
+            and "/etc/smmcp" not in page)
+
+
+check("consent CSP omits form-action (multi-hop redirect) and keeps lockdown, no server path",
+      csp_locked(h.get("Content-Security-Policy", ""), b),
+      (h.get("Content-Security-Policy"), "/etc/smmcp" in b))
 s, h, b = req("POST", "/oauth/approve", form={"txn": txn, "password": "wrong-" + secrets.token_hex(4)})
 check("approve wrong password -> 401", s == 401, (s, b[:120]))
+check("401 retry page CSP omits form-action and keeps lockdown, no server path",
+      csp_locked(h.get("Content-Security-Policy", ""), b),
+      (h.get("Content-Security-Policy"), "/etc/smmcp" in b))
 s, h, b = req("POST", "/oauth/approve", form={"txn": txn, "password": OWNER})
 check("approve right password -> 303 with code", s == 303 and "code=" in h.get("Location", ""), (s, h, b[:120]))
 check("303 carries no-store + nosniff headers",
