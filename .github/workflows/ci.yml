@@ -1,0 +1,50 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile
+        run: python3 -m py_compile sm_oauth_mcp.py selftest.py ci/stub_supermemory.py ci/chunked_probe.py
+
+      - name: Start stub Supermemory + bridge
+        run: |
+          python3 ci/stub_supermemory.py --port 6767 --key test-key &
+          printf 'test-key' > "$RUNNER_TEMP/sm-key"
+          python3 sm_oauth_mcp.py gen-owner-password "$RUNNER_TEMP/owner-pass"
+          SMMCP_PORT=7699 SMMCP_PUBLIC_URL=http://127.0.0.1:7699 \
+          SMMCP_STATE="$RUNNER_TEMP/state.json" SMMCP_AUDIT="$RUNNER_TEMP/audit.jsonl" \
+          SMMCP_OWNER_FILE="$RUNNER_TEMP/owner-pass" \
+          SMMCP_ALLOWED_REDIRECT_PREFIXES="http://127.0.0.1:9999/cb/,https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-" \
+          SMMCP_MAX_FAILS_IP=1000 SMMCP_MAX_FAILS_GLOBAL=1000 \
+          SUPERMEMORY_BASE_URL=http://127.0.0.1:6767 SUPERMEMORY_KEY_FILE="$RUNNER_TEMP/sm-key" \
+          nohup python3 sm_oauth_mcp.py > "$RUNNER_TEMP/server.log" 2>&1 &
+          for i in $(seq 1 20); do
+            curl -fsS -o /dev/null http://127.0.0.1:7699/health && break
+            sleep 0.5
+          done
+          curl -fsS -o /dev/null http://127.0.0.1:7699/health
+
+      - name: Selftest (43 checks)
+        env:
+          SELFTEST_LOCKOUT: "1"
+        run: python3 selftest.py http://127.0.0.1:7699 "$RUNNER_TEMP/owner-pass" "$RUNNER_TEMP/sm-key" smmcp-selftest
+
+      - name: Chunked POST /mcp probe
+        run: python3 ci/chunked_probe.py http://127.0.0.1:7699 "$RUNNER_TEMP/owner-pass"
+
+      - name: Server log
+        if: failure()
+        run: cat "$RUNNER_TEMP/server.log"
