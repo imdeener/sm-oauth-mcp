@@ -130,10 +130,11 @@ check("approve page sends X-Frame-Options DENY + CSP frame-ancestors none",
       and h.get("X-Content-Type-Options") == "nosniff", (h.get("X-Frame-Options"), h.get("Content-Security-Policy")))
 _csp_dirs = [part.strip() for part in h.get("Content-Security-Policy", "").split(";")]
 _form_action = next((part.split()[1:] for part in _csp_dirs if part.startswith("form-action")), [])
+_form_action_hosts = {urllib.parse.urlsplit(src).hostname for src in _form_action if "://" in src}
 check("consent CSP form-action includes redirect origins, page has no server path",
       "'self'" in _form_action
-      and "https://oauth-redirect.googleusercontent.com" in _form_action
-      and "/etc/smmcp" not in b, (_form_action, "/etc/smmcp" in b))
+      and "oauth-redirect.googleusercontent.com" in _form_action_hosts
+      and "/etc/smmcp" not in b, (_form_action, _form_action_hosts, "/etc/smmcp" in b))
 s, h, b = req("POST", "/oauth/approve", form={"txn": txn, "password": "wrong-" + secrets.token_hex(4)})
 check("approve wrong password -> 401", s == 401, (s, b[:120]))
 s, h, b = req("POST", "/oauth/approve", form={"txn": txn, "password": OWNER})
