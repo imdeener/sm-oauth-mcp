@@ -25,7 +25,7 @@ python3 sm_oauth_mcp.py gen-owner-password /tmp/owner-pass
 SMMCP_PORT=7699 SMMCP_PUBLIC_URL=http://127.0.0.1:7699 \
 SMMCP_STATE=/tmp/state.json SMMCP_AUDIT=/tmp/audit.jsonl \
 SMMCP_OWNER_FILE=/tmp/owner-pass \
-SMMCP_ALLOWED_REDIRECT_PREFIXES="http://127.0.0.1:9999/cb/,https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-" \
+SMMCP_ALLOWED_REDIRECT_PREFIXES="http://127.0.0.1:9999/cb/*,https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*" \
 SMMCP_MAX_FAILS_IP=1000 SMMCP_MAX_FAILS_GLOBAL=1000 \
 SUPERMEMORY_BASE_URL=http://127.0.0.1:6767 SUPERMEMORY_KEY_FILE=/tmp/sm-key \
 python3 sm_oauth_mcp.py &

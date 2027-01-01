@@ -31,19 +31,34 @@ Out of scope for this server: the Supermemory binary itself, the network path/TL
   password grants. Authorization codes are single use, short-lived, and bound to
   client id, redirect uri and code challenge.
 - **Dynamic client registration** is open (as MCP requires) but every `redirect_uri`
-  must be either exactly an allowlisted prefix or that prefix plus a strict suffix
-  (`[A-Za-z0-9_-]{1,128}`, full match, CR/LF/NUL rejected). Default allowlist: the six
-  Google account-linking callback hosts. Registration is rate-limited per successful
-  registration per IP and capped in total; invalid registrations do not consume quota.
+  must match the allowlist: a plain entry is an exact URI; an entry ending in `*`
+  accepts one non-empty suffix `[A-Za-z0-9_-]{1,128}` (full match; CR/LF/NUL rejected).
+  Default allowlist: the six Google account-linking callback patterns. Registration is
+  rate-limited per IP with an atomic check-and-record right before storing the client
+  (concurrent requests cannot overshoot) and capped in total; invalid registrations do
+  not consume quota.
 - **Cross-client isolation**: a code, refresh token or rotated-token tombstone is only
   consumed/revoked by the client it was issued to. Foreign attempts get a generic
   `invalid_grant` and never affect the owner's tokens. `used_refresh` tombstones record
   their owner; only revoked/rotated *refresh* tokens are tombstoned (revoking an access
   token does not).
 - **Code replay**: reusing a redeemed authorization code returns `invalid_grant` and
-  revokes the access/refresh tokens minted from it (RFC 6749 §4.1.2).
-- **Per-request deadline** (`SMMCP_REQUEST_TIMEOUT`, 20 s) bounds the whole request, so
-  a slow-loris trickling headers cannot hold a connection open.
+  revokes the tokens of that code's family — the initial pair and every token obtained
+  by rotating its refresh token (RFC 6749 §4.1.2). Legacy rotated-token tombstones
+  from v1.1 (owner unknown) are still treated as reuse.
+- **Per-request deadline** (`SMMCP_REQUEST_TIMEOUT`, 20 s): each request gets a
+  wall-clock deadline enforced both by the reader wrapper and by a watchdog timer that
+  closes the socket, so trickling headers or a trickling body cannot outlive it.
+- **Strict HTTP framing**: `Content-Length` and chunk sizes must be plain digits
+  (`+`, `_`, `0x` rejected → 400); chunk terminators must be CRLF; a missing trailer
+  terminator is 400; `Expect: 100-continue` is answered with `100 Continue`.
+- **Client identity behind the proxy**: with `SMMCP_TRUST_PROXY=1` the right-most
+  `X-Forwarded-For` hop (the one Tailscale Funnel appends) is used, and only if it
+  parses as an IP address; otherwise the loopback peer is used. Values cannot inject
+  text into logs or rate-limit keys.
+- **Failure accounting** for wrong owner passwords is atomic: an attempt is recorded
+  under the failure lock and the response flips to 429 the moment the per-IP / global
+  limit is reached; a per-txn counter burns the transaction after 5 attempts.
 - Consent page is gated by the **owner password**, compared with
   `secrets.compare_digest`, served with `Cache-Control: no-store`, `X-Frame-Options:
   DENY`, a restrictive CSP, `X-Content-Type-Options: nosniff`, `Referrer-Policy:
@@ -64,14 +79,16 @@ Out of scope for this server: the Supermemory binary itself, the network path/TL
 - **Revocation**: RFC 7009 `POST /revoke` lets the owning client revoke an access or
   refresh token (client authentication required). Revoked refresh tokens are tombstoned
   like rotated ones, so a later replay still triggers family revocation.
-- `state.json` is written atomically with mode 0600 inside a 0700 directory (created
-  0700); `audit.jsonl` is created 0600 and every line is valid JSON (fields are bounded
-  before serialisation); codes, tokens and tombstones are pruned on load and on every
-  mutation. Corrupt/non-numeric timestamps in state degrade to "expired" instead of
-  crashing startup.
-- Namespaces, document ids and `memory_list.type` are validated against a strict
-  segment pattern before being URL-quoted into Supermemory REST paths (no `..`/`%2F`
-  traversal; `memory_list.type` is an enum).
+- `state.json` is written atomically with fsync (file + directory) and mode 0600
+  inside a 0700 directory (created 0700); stale `state.json.tmp.*` files from a crash
+  are removed at startup; `audit.jsonl` is created 0600 and every line is valid JSON
+  (fields are bounded before serialisation, `error` holds up to 300 chars on failures);
+  codes, tokens and tombstones are pruned on load and on every mutation. Corrupt or
+  non-dict entries in any bucket are ignored instead of crashing startup or requests.
+- Namespaces (Supermemory's own rule: `[A-Za-z0-9_:-]{1,100}`) and document ids
+  (no `/`, `..` or control chars) are validated before being URL-quoted into Supermemory
+  REST paths; `memory_list.type` is an enum. Unexpected upstream namespace names are
+  skipped during all-namespace search instead of aborting it.
 - The MCP endpoint requires a valid bearer token; missing/invalid gets 401 with
   `WWW-Authenticate: Bearer resource_metadata=…`.
 - Tool inputs are validated; response sizes are capped; Supermemory REST calls happen
@@ -103,9 +120,15 @@ Out of scope for this server: the Supermemory binary itself, the network path/TL
 - **Audit log is metadata only** (tool, namespace, ok, byte size). No content is logged.
 - **Rate limits are in-memory**: a restart clears them.
 - **The secret guard is best-effort**: it matches common key/credential shapes on the
-  content of a single call. A secret split across two calls, encoded, or written in an
-  unusual format is not detected; treat the memory store as private data and do not
-  store credentials in it at all.
+  content of a single call (PEM blocks, `sk-…`, Stripe/GitHub/Slack/Google/AWS key
+  ids, JWTs, bearer tokens, `key=value`-style assignments, 4x4 card numbers with
+  separators). Plain 40/64-char hex digests and bare 16-digit numbers are deliberately
+  not flagged. A secret split across two calls, encoded, or written in an unusual format
+  is not detected; treat the memory store as private data and do not store credentials
+  in it at all.
+- **Concurrent legitimate refreshes**: if a client sends two refresh requests for the
+  same token at once, the second is treated as reuse and the family is revoked (both
+  requests fail on the next use). Fail-safe; clients should refresh serially.
 - **The owner password gate protects issuance, not usage**: whoever holds a valid access
   or refresh token can use the tools until revocation.
 - **Single process, single store**: state is a JSON file; no HA/replication.

@@ -9,7 +9,7 @@
 ## Verification
 
 - [ ] `python3 -m py_compile sm_oauth_mcp.py selftest.py ci/*.py`
-- [ ] `SELFTEST_LOCKOUT=1 python3 selftest.py …` against the stub → __/87 checks
+- [ ] `SELFTEST_LOCKOUT=1 python3 selftest.py …` against the stub → __/109 checks
 - [ ] `python3 ci/chunked_probe.py …` → 200
 - [ ] Docs updated (README / SECURITY / config table) when behaviour or defaults changed
 

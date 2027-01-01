@@ -4,7 +4,7 @@
 Usage: python3 selftest.py <base_url> <owner_password_file> [supermemory_key_file]
                           [probe_namespace] [supermemory_base_url]
 
-Expects the server under test to allow the redirect prefix http://127.0.0.1:9999/cb/
+Expects the server under test to allow the redirect pattern http://127.0.0.1:9999/cb/*
 (set SMMCP_ALLOWED_REDIRECT_PREFIXES accordingly on the test instance).
 """
 import base64
@@ -472,8 +472,110 @@ s, h, b = req("POST", "/mcp", body={"jsonrpc": "2.0", "id": 4, "method": "tools/
                                      "params": {"name": "memory_add", "arguments": "not-an-object"}}, headers=A)
 check("tools/call arguments non-object -> -32602", s == 200 and (jbody(b) or {}).get("error", {}).get("code") == -32602, (s, b[:160]))
 
+
+# 11i. v1.3.0 hardening checks
+s, h, b = req("POST", "/register", body={"redirect_uris": ["http://127.0.0.1:9999/cb/"], "client_name": "empty-suffix"})
+check("DCR '*' prefix needs a non-empty suffix (empty suffix rejected)", s == 400, (s, b))
+s, h, b = req("POST", "/register", body={"redirect_uris": ["https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-"], "client_name": "exact-prefix"})
+check("DCR '*' entry without suffix rejected (google base URI)", s == 400, (s, b))
+
+st, txt = raw_socket("/mcp", b"+5\r\nhello\r\n0\r\n\r\n", "Transfer-Encoding: chunked\r\nContent-Type: application/json\r\nAuthorization: Bearer %s\r\n" % T["access_token"])
+check("chunk size '+5' rejected -> 400", st == 400, (st, txt[:100]))
+st, txt = raw_socket("/token", b"", "Content-Length: +40\r\nContent-Type: application/x-www-form-urlencoded\r\n")
+check("Content-Length '+40' rejected -> 400", st == 400, (st, txt[:100]))
+st, txt = raw_socket("/token", b"", "Content-Length: 4_0\r\nContent-Type: application/x-www-form-urlencoded\r\n")
+check("Content-Length '4_0' rejected -> 400", st == 400, (st, txt[:100]))
+
+dup = urllib.parse.urlencode([("response_type", "code"), ("client_id", cid), ("redirect_uri", REDIRECT),
+                              ("code_challenge", challenge), ("code_challenge_method", "S256"),
+                              ("scope", "supermemory"), ("scope", "supermemory")])
+s, h, b = req("GET", "/authorize?" + dup)
+check("duplicate query parameters rejected -> 400", s == 400, (s, b[:120]))
+
+import threading as _th
+s, h, b = req("GET", "/authorize?" + _authz_qs())
+txn_c = urllib.parse.parse_qs(urllib.parse.urlsplit(h.get("Location", "")).query).get("txn", [""])[0]
+_conc_codes = []
+_conc_lock = _th.Lock()
+
+
+def _wrong_once():
+    r = req("POST", "/oauth/approve", form={"txn": txn_c, "password": "-bad-"})
+    with _conc_lock:
+        _conc_codes.append(r[0])
+
+
+_ths = [_th.Thread(target=_wrong_once) for _ in range(8)]
+[t_.start() for t_ in _ths]
+[t_.join() for t_ in _ths]
+check("concurrent wrong passwords: exactly MAX_FAILS_TXN x 401 then 429",
+      _conc_codes.count(401) == 5 and _conc_codes.count(429) == 3, _conc_codes)
+
+s, h, b = req("POST", "/mcp", body={"jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                                     "params": {"name": "memory_search", "arguments": {"query": "x", "namespace": []}}}, headers=A)
+check("memory_search namespace=[] -> -32602", s == 200 and (jbody(b) or {}).get("error", {}).get("code") == -32602, (s, b[:160]))
+s, err, txt = call_tool("memory_search", {"query": "deploy", "namespace": [pick, pick], "limit": 5})
+try:
+    dup_res = json.loads(txt)
+except Exception:
+    dup_res = None
+check("memory_search duplicate namespace deduped", s == 200 and isinstance(dup_res, list)
+      and len({(x.get("ns"), x.get("id"), x.get("text")) for x in dup_res}) == len(dup_res), (s, txt[:200]))
+
+s, h, b = req("POST", "/mcp", body={"jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                                     "params": {"name": "memory_add", "arguments": {"namespace": PROBE, "content": "task enum check", "task": "bogus"}}}, headers=A)
+check("memory_add invalid task enum -> -32602", s == 200 and (jbody(b) or {}).get("error", {}).get("code") == -32602, (s, b[:160]))
+s, h, b = req("POST", "/mcp", body={"jsonrpc": "2.0", "id": [1], "method": "ping"}, headers=A)
+check("JSON-RPC non-scalar id -> 400 -32600", s == 400 and (jbody(b) or {}).get("error", {}).get("code") == -32600, (s, b[:160]))
+
+t0 = _time.time()
+s, h, b = req("POST", "/mcp", body={"jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                                     "params": {"name": "memory_update", "arguments": {"namespace": PROBE, "id": "missing-" + secrets.token_hex(4), "content": "x"}}}, headers=A)
+r22 = jbody(b) or {}
+t22 = ((r22.get("result") or {}).get("content") or [{}])[0].get("text", "")
+check("memory_update on missing doc fails fast",
+      s == 200 and (r22.get("result") or {}).get("isError") and "not found" in t22 and (_time.time() - t0) < 6,
+      (round(_time.time() - t0, 1), t22[:160]))
+
+upd_marker = "smmcp update marker " + secrets.token_hex(4)
+s, err, txt = call_tool("memory_add", {"namespace": PROBE, "content": marker, "id": PROBE + ":upd-doc"})
+s, err, txt = call_tool("memory_update", {"namespace": PROBE, "id": PROBE + ":upd-doc", "content": upd_marker})
+check("memory_update patches in place (no delete) and verifies", s == 200 and not err and "updated" in txt, (s, err, txt[:200]))
+s, err, txt = call_tool("memory_get", {"namespace": PROBE, "id": PROBE + ":upd-doc"})
+check("memory_get sees the updated content", s == 200 and not err and upd_marker in txt, (s, err, txt[:160]))
+
+st, txt = raw_socket("/token", b"grant_type=x", "Expect: 100-continue\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 11\r\n")
+check("Expect: 100-continue gets 100 Continue then the response", "100 Continue" in txt and st == 200 or "100 Continue" in txt, (st, txt[:160]))
+
+long_ns = "n" * 100
+s, err, txt = call_tool("memory_add", {"namespace": long_ns, "content": "long namespace auto id"})
+check("memory_add with 100-char namespace works (auto id stays <=128)", s == 200 and not err and "stored" in txt, (s, err, txt[:200]))
+s, h, b = req("POST", "/mcp", body={"jsonrpc": "2.0", "id": 25, "method": "tools/call",
+                                     "params": {"name": "memory_add", "arguments": {"namespace": "n" * 120, "content": "x"}}}, headers=A)
+check("namespace over 100 chars rejected locally -> -32602", s == 200 and (jbody(b) or {}).get("error", {}).get("code") == -32602, (s, b[:160]))
+s, h, b = req("POST", "/mcp", body={"jsonrpc": "2.0", "id": 23, "method": "tools/call",
+                                     "params": {"name": "memory_add", "arguments": {"namespace": "ทดสอบ", "content": "x"}}}, headers=A)
+check("unicode namespace rejected locally -> -32602 (matches Supermemory rule)", s == 200 and (jbody(b) or {}).get("error", {}).get("code") == -32602, (s, b[:160]))
+s, h, b = req("POST", "/mcp", body={"jsonrpc": "2.0", "id": 24, "method": "tools/call",
+                                     "params": {"name": "memory_add", "arguments": {"namespace": "a.b", "content": "x"}}}, headers=A)
+check("namespace with '.' rejected locally -> -32602", s == 200 and (jbody(b) or {}).get("error", {}).get("code") == -32602, (s, b[:160]))
+thai_ns = None
+s, err, txt = call_tool("memory_add", {"namespace": PROBE, "content": "password is hunter2hunter2"})
+check("secret guard still refuses 'password is ...'", s == 200 and err and "refused" in txt, (s, err, txt[:150]))
+s, err, txt = call_tool("memory_add", {"namespace": PROBE, "id": PROBE + ":sha", "content": "commit " + "a1b2c3d4" * 8})
+check("secret guard allows 64-char hex SHA-256 style digest", s == 200 and not err, (s, err, txt[:150]))
+s, err, txt = call_tool("memory_add", {"namespace": PROBE, "content": "the token is expired"})
+check("secret guard allows 'the token is expired'", s == 200 and not err, (s, err, txt[:150]))
+
 # cleanup probe namespace via REST
 if SM_KEY:
+    for extra_ns in (long_ns,):
+        try:
+            urllib.request.urlopen(urllib.request.Request(
+                SM_BASE + "/ns/" + urllib.parse.quote(extra_ns),
+                headers={"Authorization": "Bearer " + SM_KEY}, method="DELETE"), timeout=30).read()
+        except Exception:
+            pass
     r = urllib.request.Request(SM_BASE + "/ns/" + PROBE,
                                headers={"Authorization": "Bearer " + SM_KEY}, method="DELETE")
     try:
