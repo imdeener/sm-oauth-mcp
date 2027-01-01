@@ -37,7 +37,7 @@ jobs:
           done
           curl -fsS -o /dev/null http://127.0.0.1:7699/health
 
-      - name: Selftest (43 checks)
+      - name: Selftest (50 checks)
         env:
           SELFTEST_LOCKOUT: "1"
         run: python3 selftest.py http://127.0.0.1:7699 "$RUNNER_TEMP/owner-pass" "$RUNNER_TEMP/sm-key" smmcp-selftest

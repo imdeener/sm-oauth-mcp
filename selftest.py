@@ -76,7 +76,7 @@ check("metadata protected-resource/mcp", s == 200 and j and j["resource"] == BAS
 s, h, b = req("GET", "/.well-known/oauth-authorization-server")
 j = jbody(b)
 check("metadata authorization-server", s == 200 and j and all(k in j for k in (
-    "authorization_endpoint", "token_endpoint", "registration_endpoint")) and j["code_challenge_methods_supported"] == ["S256"]
+    "authorization_endpoint", "token_endpoint", "registration_endpoint", "revocation_endpoint")) and j["code_challenge_methods_supported"] == ["S256"]
       and j["grant_types_supported"] == ["authorization_code", "refresh_token"], (s, b))
 
 # 2. unauthenticated MCP
@@ -249,6 +249,27 @@ s, err, txt = call_tool("memory_delete", {"namespace": PROBE, "id": PROBE + ":do
 check("tool memory_delete", s == 200 and "deleted" in txt, (s, err, txt[:200]))
 s, h, b = req("POST", "/mcp", body=init, headers={"Authorization": "Bearer bogus", "Accept": "application/json"})
 check("MCP bogus token -> 401", s == 401, s)
+
+# 9b. RFC 7009 revocation
+code4 = fresh_code()
+s, h, b = req("POST", "/token", form={"grant_type": "authorization_code", "code": code4, "redirect_uri": REDIRECT,
+                                       "client_id": cid, "client_secret": csec, "code_verifier": verifier})
+rv = jbody(b)
+check("token exchange (revoke test pair) -> 200", s == 200 and rv.get("access_token") and rv.get("refresh_token"), (s, b))
+s, h, b = req("POST", "/revoke", form={"token": rv["access_token"]})
+check("revoke without client auth -> 401", s == 401, (s, b))
+s, h, b = req("POST", "/revoke", form={"token": rv["access_token"], "client_id": cid, "client_secret": csec})
+check("revoke access token -> 200 empty", s == 200 and b == "", (s, b))
+s, h, b = req("POST", "/mcp", body=init, headers={"Authorization": "Bearer " + rv["access_token"], "Accept": "application/json"})
+check("revoked access token -> 401 on /mcp", s == 401, s)
+s, h, b = req("POST", "/revoke", form={"token": rv["refresh_token"], "token_type_hint": "refresh_token",
+                                       "client_id": cid, "client_secret": csec})
+check("revoke refresh token -> 200", s == 200, (s, b))
+s, h, b = req("POST", "/token", form={"grant_type": "refresh_token", "refresh_token": rv["refresh_token"],
+                                       "client_id": cid, "client_secret": csec})
+check("revoked refresh token -> 400 invalid_grant", s == 400 and jbody(b).get("error") == "invalid_grant", (s, b))
+s, h, b = req("POST", "/revoke", form={"token": "unknown-" + secrets.token_hex(8), "client_id": cid, "client_secret": csec})
+check("revoke unknown token -> 200 (RFC 7009)", s == 200, (s, b))
 
 # 10. refresh replay detection revokes the client family
 s, h, b = req("POST", "/token", form={"grant_type": "refresh_token", "refresh_token": tok["refresh_token"],

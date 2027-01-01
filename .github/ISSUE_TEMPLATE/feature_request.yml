@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest an improvement or a new client / deployment target
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Keep in mind the ground rules in CONTRIBUTING.md (stdlib only, small surface).
+  - type: input
+    id: client
+    attributes:
+      label: Which client(s) does this affect?
+      placeholder: "Gemini, Claude.ai, Codex, ..."
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope check
+      options:
+        - label: This does not require a third-party dependency
+        - label: I understand auth/consent changes need tests and a SECURITY.md note

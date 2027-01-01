@@ -25,11 +25,28 @@ client (Gemini app)
                                                               → http://127.0.0.1:6767 REST (bearer key)
 ```
 
+## Demo
+
+The consent page a client lands on after the provider's account-linking screen
+(served by the bridge itself, shown here from a local test instance):
+
+![Consent page](docs/consent-page.png)
+
+A chat round trip (Gemini Connected Apps):
+
+```
+User    Use Supermemory to search my memory about the deploy process
+Gemini  → memory_search {"query": "deploy process"}   (namespace omitted = all namespaces)
+        ← 3 hits, similarity 0.84 … 0.79
+Gemini  Deploys merge to main, the webhook rebuilds the site in 2-3 minutes, ...
+```
+
 ## Features
 
 - MCP Streamable HTTP (`POST /mcp`), JSON responses, `GET /mcp` → 405 (no SSE stream)
 - OAuth 2.1: DCR, authorization code + PKCE S256, refresh rotation with reuse detection,
-  RFC 9728 protected-resource metadata, RFC 8414 authorization-server metadata
+  RFC 7009 token revocation (`POST /revoke`), RFC 9728 protected-resource metadata,
+  RFC 8414 authorization-server metadata
 - Owner-password consent page (HTML), constant-time compare, per-IP / global / per-txn
   attempt limits
 - State on disk with **sha256-hashed token keys** (`state.json`, 0600, dir 0700)
@@ -96,6 +113,7 @@ tool call shows a per-tool permission card.
 | GET | `/oauth/approve` | consent page (owner password form) |
 | POST | `/oauth/approve` | verifies password → 303 `redirect_uri?code&state` |
 | POST | `/token` | `authorization_code` and `refresh_token` grants |
+| POST | `/revoke` | RFC 7009 revocation (client auth required; unknown token → 200) |
 | POST | `/mcp` | MCP JSON-RPC (Bearer). 401 with `WWW-Authenticate` otherwise |
 | GET/HEAD | `/mcp` | 401 without token, 405 with token (SSE stream not offered) |
 | GET | `/health` | liveness |
@@ -127,8 +145,10 @@ All via environment (`/etc/smmcp/sm-mcp.env`). See `deploy/sm-mcp.env.example`.
 
 - **Rotate the owner password**: `python3 /opt/smmcp/sm_oauth_mcp.py gen-owner-password /etc/smmcp/owner-password`
   (chown `root:smmcp`, chmod 640) — takes effect on the next consent submission.
+- **Revoke one token (RFC 7009)**: `POST /revoke` with `token=…` as form data plus the
+  client credentials the token was issued to. Unknown tokens answer 200.
 - **Revoke every client and token**: `rm /var/lib/smmcp/state.json && systemctl restart smmcp`.
-  Clients must reconnect. (There is no RFC 7009 revocation endpoint.)
+  Clients must reconnect.
 - **Logs**: `journalctl -u smmcp` (request lines, registration, token issue, tool-call
   names) and `/var/lib/smmcp/audit.jsonl`.
 - **Upgrade**: replace `sm_oauth_mcp.py` and `systemctl restart smmcp`; state survives
@@ -140,7 +160,8 @@ All via environment (`/etc/smmcp/sm-mcp.env`). See `deploy/sm-mcp.env.example`.
 `selftest.py` drives a running instance over HTTP: discovery, 401 + `WWW-Authenticate`,
 DCR allowlist rejections, PKCE failures, code/refresh replay, refresh-reuse family
 revocation, per-txn lockout, MCP initialize/list/call against the real Supermemory
-store, secret guard, probe-namespace cleanup (43 checks).
+store, secret guard, RFC 7009 revocation, refresh-reuse family revocation, probe-namespace
+cleanup (50 checks).
 
 ```bash
 # on the host: temporary instance on 7699 with a local test redirect prefix
@@ -188,6 +209,12 @@ redirect), tokens are stored hashed, and the blast radius is Supermemory content
   `Content-Length`; the server decodes chunked bodies.
 - Claude.ai / other browser MCP clients need their callback URI added to
   `SMMCP_ALLOWED_REDIRECT_PREFIXES` (and `token_endpoint_auth_method` `none` is accepted).
+
+## Contributing
+
+Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Please do
+not open a public issue for security problems; use GitHub's private vulnerability
+reporting as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
