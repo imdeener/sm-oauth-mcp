@@ -54,10 +54,11 @@ Gemini  Deploys merge to main, the webhook rebuilds the site in 2-3 minutes, ...
   `memory_add`, `memory_search` (omitting `namespace` searches all namespaces),
   `memory_get`, `memory_update` (delete + re-add, verified), `memory_delete`,
   `memory_list`, `memory_profile`, `memory_namespaces`
-- Secret-looking content is refused before it is stored; instruction-shaped content gets
-  a warning appended to the tool result
-- JSONL audit line per tool call (`audit.jsonl`: tool, namespace, ok, byte size — never
-  content)
+- Secret-looking content is refused before it is stored (`SUPERMEMORY_REDACT=1`;
+  `memory_add` / `memory_update`, 4000-char content cap); instruction-shaped content gets
+  a warning appended to the tool result or a `warning` field on returned JSON
+- JSONL audit line per tool call (`audit.jsonl`: tool, namespace, ok, UTF-8 byte size,
+  plus `error` (≤300 chars) on failures — never content)
 
 ## Requirements
 
@@ -140,6 +141,11 @@ All via environment (`/etc/smmcp/sm-mcp.env`). See `deploy/sm-mcp.env.example`.
 | `SUPERMEMORY_DEFAULT_NAMESPACE` | `ops` | namespace used when a tool call omits one (except `memory_search`) |
 | `SUPERMEMORY_SEARCH_LIMIT` / `_THRESHOLD` | 6 / 0.6 | default search size / minimum similarity |
 | `SUPERMEMORY_DEFAULT_TASK` / `SUPERMEMORY_DREAMING` | `memory` / `dynamic` | Supermemory ingest options |
+| `SUPERMEMORY_TIMEOUT` | 120 | HTTP timeout (seconds) for Supermemory REST calls |
+| `SUPERMEMORY_REDACT` | 1 | refuse secret-looking content on `memory_add`/`memory_update` (`0` disables) |
+| `SUPERMEMORY_API_KEY` | — | fallback when the key file is unreadable (prefer the file) |
+| `SMMCP_TRUST_PROXY` | 0 | `1` = take the client IP from the first `X-Forwarded-For` hop when the peer is loopback (Tailscale Funnel / local reverse proxy). Only enable behind a proxy that overwrites the header |
+| `SMMCP_REQUEST_TIMEOUT` | 20 | total wall-clock deadline per HTTP request (seconds), bounds slow-loris |
 
 ## Operations
 
@@ -160,8 +166,9 @@ All via environment (`/etc/smmcp/sm-mcp.env`). See `deploy/sm-mcp.env.example`.
 `selftest.py` drives a running instance over HTTP: discovery, 401 + `WWW-Authenticate`,
 DCR allowlist rejections, PKCE failures, code/refresh replay, refresh-reuse family
 revocation, per-txn lockout, MCP initialize/list/call against the real Supermemory
-store, secret guard, RFC 7009 revocation, refresh-reuse family revocation, probe-namespace
-cleanup (50 checks).
+store, secret guard, RFC 7009 revocation, refresh-reuse family revocation, cross-client
+isolation, code-replay revocation, JSON-RPC edges, raw chunked/Content-Length abuse,
+probe-namespace cleanup (87 checks).
 
 ```bash
 # on the host: temporary instance on 7699 with a local test redirect prefix
@@ -176,8 +183,9 @@ nohup python3 sm_oauth_mcp.py > /tmp/smmcp-test/server.log 2>&1 &
 SELFTEST_LOCKOUT=1 python3 selftest.py http://127.0.0.1:7699 /tmp/smmcp-test/owner-pass /path/to/api-key smmcp-selftest
 ```
 
-The lockout test burns a consent txn with 5 wrong passwords, so run the test instance
-with the raised `SMMCP_MAX_FAILS_*` values above (or wait 10 minutes between runs).
+The lockout test burns a consent txn with 5 wrong passwords (6th attempt → 429), so run
+the test instance with the raised `SMMCP_MAX_FAILS_*` values above (or wait 10 minutes
+between runs).
 The 3rd argument (Supermemory key file) enables the probe-namespace cleanup via
 `http://127.0.0.1:6767/ns/<probe>`; the optional 5th argument overrides that cleanup
 base URL.
@@ -203,6 +211,16 @@ redirect), tokens are stored hashed, and the blast radius is Supermemory content
 ## Compatibility notes
 
 - Tested with Gemini Connected Apps (custom MCP app, URL with explicit port works).
+- `/authorize` redirects back to the client with `error=…` (RFC 6749 §4.1.2.1) for
+  `unsupported_response_type`, `invalid_scope` and PKCE problems; only an unknown
+  `client_id` or unregistered `redirect_uri` gets a plain 400 (never redirect there).
+- Only the `supermemory` scope is accepted; requested scopes are validated and tokens are
+  minted with `scope=supermemory`.
+- Oversized bodies get `413`; malformed `Content-Length`/chunk framing gets `400`.
+- Unknown tools / invalid arguments return JSON-RPC `-32602`; tool execution failures
+  return `result.isError=true`.
+- `memory_get` honours `include`; `memory_get` on a missing id fails immediately (tool
+  error), it no longer polls for 30 s inside the bridge.
 - Google's client calls `GET /mcp` expecting nothing; the server answers 405 — that is
   accepted (the MCP spec allows it when no SSE stream is offered).
 - Google sends some `POST /mcp` bodies with `Transfer-Encoding: chunked` and no
